@@ -3,13 +3,15 @@ from flask import Flask, jsonify
 
 # ---- Réglages (à ajuster) ----
 MIN_LIQ = 5000       # liquidité minimale en $
-MIN_AGE_MIN = 5      # âge minimal du token en minutes
+MIN_AGE_MIN = 3      # âge minimal du token en minutes
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
 MIN_SCORE = 55       # score minimal pour afficher un token
+MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
 MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
 MAX_H1_DOWN = -50    # rejet si le prix a perdu plus de 50 % en 1h (chute)
 MAX_VOL_RATIO = 4    # rejet si volume 1h > 4x le market cap (faux volume probable)
-RECHECK_MIN = 10     # minutes avant de revérifier que les holders augmentent
+RECHECK_MIN = 5      # minutes avant de revérifier que les holders augmentent
+MIN_GROWTH_PCT_MIN = 1   # croissance minimale des holders : 1 % par minute écoulée
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 DEX = "https://api.dexscreener.com"
 RC = "https://api.rugcheck.xyz/v1/tokens"
@@ -36,7 +38,7 @@ def new_solana_mints():
                     out.append(t["tokenAddress"])
         except Exception as e:
             print("source error:", e)
-    for kind in ("new_pools", "trending_pools"):   # GeckoTerminal : toutes les nouvelles pools
+    for kind in ("new_pools", "trending_pools", "dexes/pump-fun/pools"):   # GeckoTerminal : toutes les nouvelles pools
         try:
             for x in get(f"{GECKO}/{kind}").get("data", []):
                 tid = (((x.get("relationships") or {}).get("base_token") or {}).get("data") or {}).get("id", "")
@@ -47,7 +49,7 @@ def new_solana_mints():
     return list(dict.fromkeys(out))
 
 
-def rug_data(mint):
+def rug_data(mint, pre=False):
     """Holders, top10, insiders, LP verrouillé. None = token rejeté."""
     r = get(f"{RC}/{mint}/report")
     if r.get("rugged") or any(x.get("level") == "danger" for x in (r.get("risks") or [])):
@@ -57,7 +59,10 @@ def rug_data(mint):
         pools |= {m.get("pubkey"), m.get("liquidityA"), m.get("liquidityB")}
         lp = max(lp, (m.get("lp") or {}).get("lpLockedPct") or 0)
     holders = r.get("topHolders") or []
-    top = [h for h in holders if h.get("address") not in pools and h.get("owner") not in pools][:10]
+    top = [h for h in holders if h.get("address") not in pools and h.get("owner") not in pools]
+    if pre and top and top[0].get("pct", 0) >= 50:   # la courbe de bonding détient l'essentiel du supply
+        top = top[1:]
+    top = top[:10]
     return {
         "holders": r.get("totalHolders"),
         "top10": sum(h.get("pct", 0) for h in top) if top else None,
@@ -84,6 +89,7 @@ def analyse(mint):
     if not pairs:
         return None
     p = max(pairs, key=lambda x: (x.get("liquidity") or {}).get("usd", 0))
+    pre = (p.get("dexId") or "").lower() == "pumpfun"      # pas encore migré
     liq = (p.get("liquidity") or {}).get("usd", 0)
     vol = (p.get("volume") or {}).get("h1", 0)
     mc = p.get("marketCap") or p.get("fdv") or 0
@@ -91,15 +97,17 @@ def analyse(mint):
     buys, sells = tx.get("buys", 0), tx.get("sells", 0)
     created = p.get("pairCreatedAt")
     age = (time.time() * 1000 - created) / 60000 if created else None
-    if liq < MIN_LIQ or mc <= 0 or (age is not None and age < MIN_AGE_MIN):
+    if liq < (MIN_LIQ_PRE if pre else MIN_LIQ) or mc <= 0:
         return None
+    if age is not None and age < MIN_AGE_MIN:        # trop récent : à revoir quand il aura l'âge
+        return {"young": (MIN_AGE_MIN - age) * 60 + 5}
     h1 = (p.get("priceChange") or {}).get("h1")
     if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):   # déjà parti ou en chute
         return None
     if vol / mc > MAX_VOL_RATIO:                                    # faux volume probable
         return None
 
-    rug = rug_data(mint)
+    rug = rug_data(mint, pre)
     if rug is None:
         return None
     h, t10, ins = rug["holders"], rug["top10"], rug["insiders"]
@@ -116,7 +124,7 @@ def analyse(mint):
     score = min(25, (h or 0) / 20)                                   # plus de holders = plus de confiance
     score += 8 if t10 is None else (20 if t10 <= 15 else 12)         # top 10 holders
     score += 7 if ins is None else (15 if ins <= 5 else 8 if ins <= 15 else 3 if ins <= 25 else 0)
-    score += 10 if rug["lp"] >= 90 else 0                            # LP brûlé / verrouillé
+    score += 10 if (rug["lp"] >= 90 or pre) else 0                            # LP brûlé / verrouillé
     score += min(10, vol / mc * 10)                                  # volume vs market cap
     score += max(0, min(10, (ratio - 0.5) * 40))                     # achats vs ventes
     score += (5 if soc.get("twitter") else 0) + (3 if soc.get("telegram") else 0) + (2 if web else 0)
@@ -128,7 +136,7 @@ def analyse(mint):
         "mint": mint, "name": p["baseToken"].get("name"), "symbol": sym,
         "score": max(0, round(score)), "mcap": mc, "liq": liq, "vol": vol,
         "buys": buys, "sells": sells, "age": round(age) if age is not None else None,
-        "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
+        "pre": pre, "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
         "twitter": soc.get("twitter"), "telegram": soc.get("telegram"), "web": web,
         "axiom": f"https://axiom.trade/meme/{p['pairAddress']}",
         "t": int(time.time()),
@@ -208,23 +216,29 @@ def refresh():
 def step():
     for m in new_solana_mints():
         if m not in SEEN and m not in WAIT and m not in CAND:
-            WAIT[m] = time.time()
-    for m, t0 in list(WAIT.items()):
-        if time.time() - t0 < MIN_AGE_MIN * 60:      # trop récent : on attend
+            WAIT[m] = 0                                  # à analyser tout de suite
+    for m, at in list(WAIT.items()):
+        if time.time() < at:                             # token trop récent : on attend son âge
             continue
-        del WAIT[m]
-        SEEN.add(m)
         t = safe(analyse, m)
-        if t and t["score"] >= MIN_SCORE:
-            CAND[m] = {"t": time.time(), "h0": t["holders"]}
+        if t and "young" in t:
+            WAIT[m] = time.time() + t["young"]
+        else:
+            del WAIT[m]
+            SEEN.add(m)
+            if t and t["score"] >= MIN_SCORE:
+                CAND[m] = {"t": time.time(), "h0": t["holders"]}
         time.sleep(1.5)
     for m, c in list(CAND.items()):                   # 2e passage : les holders augmentent-ils ?
         if time.time() - c["t"] < RECHECK_MIN * 60:
             continue
         del CAND[m]
         t = safe(analyse, m)
+        if t and "young" in t:
+            t = None
         h0, h1 = c["h0"], (t or {}).get("holders")
-        if t and t["score"] >= MIN_SCORE and (h0 is None or h1 is None or h1 >= h0 * 1.1):
+        mins = (time.time() - c["t"]) / 60
+        if t and t["score"] >= MIN_SCORE and (h0 is None or h1 is None or h1 >= h0 * (1 + MIN_GROWTH_PCT_MIN * mins / 100)):
             t.update(call=int(time.time()), mc_call=t["mcap"], h0=h0)
             FOUND.insert(0, t)
             del FOUND[200:]
@@ -272,30 +286,32 @@ text-decoration:none;font-size:14px;margin:0 6px 6px 0}
 a.g{background:#30363d}
 .b{display:flex;flex-wrap:wrap;align-items:center}
 .pnl{margin-left:auto;font-size:20px;font-weight:700;padding:0 4px 6px 8px}.up{color:#3fb950}.dn{color:#f85149}
-</style></head><body><h1>Tokens repérés</h1><div id="st" class="c m">Résultats : en attente...</div><div id="l">Analyse en cours...</div>
+</style></head><body><h1>Tokens repérés</h1><div class="b"><button data-f="all">Tous</button><button data-f="pre">Pré-migration</button><button data-f="mig">Migrés</button></div>
+<div id="st" class="c m">Résultats : en attente...</div><div id="l">Analyse en cours...</div>
 <script>
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const f=n=>n>=1e6?(n/1e6).toFixed(1)+"M":n>=1e3?(n/1e3).toFixed(1)+"k":Math.round(n);
 const p=v=>v==null?"?":v.toFixed(1)+"%";
+let flt="all";
 const pc=(a,b)=>a!=null&&b?Math.round((a/b-1)*100):null;
 const pnl=t=>{const v=pc(t.mc_now,t.mc_call);return v==null?"":`<span class="pnl ${v>=0?"up":"dn"}">${v>=0?"+":""}${v}%</span>`};
 const x=(a,b)=>a!=null&&b?"x"+(a/b).toFixed(2):"...";
 const link=(u,t)=>u?`<a class="g" href="${esc(u)}" target="_blank" rel="noopener">${t}</a>`:"";
 async function load(){
  const d=await (await fetch("/api/tokens")).json();
- document.getElementById("l").innerHTML=d.length?d.map(t=>`<div class="c">
- <div class="r"><b>${esc(t.symbol)} <small>${esc(t.name)}</small></b><span class="s">${t.score}</span></div>
+ document.getElementById("l").innerHTML=d.filter(t=>flt=="all"||(flt=="pre"?t.pre:!t.pre)).map(t=>`<div class="c">
+ <div class="r"><b>${esc(t.symbol)} <small>${esc(t.name)} · ${t.pre?"Pré-migration":"Migré"}</small></b><span class="s">${t.score}</span></div>
  <div class="m">MC $${f(t.mcap)} · Liq $${f(t.liq)} · Vol 1h $${f(t.vol)} · Âge ${t.age==null?"?":t.age+" min"}</div>
- <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${Math.round(t.lp)}% · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
+ <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${t.pre?"courbe":Math.round(t.lp)+"%"} · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
  <div class="m">Appelé à MC $${t.mc_call?f(t.mc_call):"?"} · Pic ${x(t.mc_max,t.mc_call)} · 1h ${x(t.mc_1h,t.mc_call)} · 6h ${x(t.mc_6h,t.mc_call)}</div>
  <div class="m">${t.buys} achats / ${t.sells} ventes · ${esc(t.mint)}</div>
  <div class="b"><button data-m="${esc(t.mint)}">Copier</button>
  <a href="${esc(t.axiom)}" target="_blank" rel="noopener">Axiom</a>
  ${link("https://app.bubblemaps.io/sol/token/"+t.mint,"Bubblemap")}
  ${link("https://rugcheck.xyz/tokens/"+t.mint,"RugCheck")}
- ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`).join(""):"Aucun token pour l'instant...";
+ ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`).join("")||"Aucun token pour l'instant...";
 }
-document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);});
+document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl){flt=fl;load();}});
 async function stats(){const d=await (await fetch("/api/stats")).json();const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}`;}
 load();stats();setInterval(load,15000);setInterval(stats,60000);
 </script></body></html>"""
