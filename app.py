@@ -1,4 +1,5 @@
 import os, json, time, threading, requests
+from collections import Counter
 from flask import Flask, jsonify
 
 # ---- Réglages (à ajuster) ----
@@ -18,7 +19,13 @@ RC = "https://api.rugcheck.xyz/v1/tokens"
 GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 
 app = Flask(__name__)
+STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont rejetés
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
+
+
+def no(reason):
+    STATS[reason] += 1
+    return None
 
 
 def get(url):
@@ -87,7 +94,7 @@ def analyse(mint):
     r = get(f"{DEX}/latest/dex/tokens/{mint}")
     pairs = [p for p in (r.get("pairs") or []) if p.get("chainId") == "solana"]
     if not pairs:
-        return None
+        return no("sans paire")
     p = max(pairs, key=lambda x: (x.get("liquidity") or {}).get("usd", 0))
     pre = (p.get("dexId") or "").lower() == "pumpfun"      # pas encore migré
     liq = (p.get("liquidity") or {}).get("usd", 0)
@@ -98,21 +105,21 @@ def analyse(mint):
     created = p.get("pairCreatedAt")
     age = (time.time() * 1000 - created) / 60000 if created else None
     if liq < (MIN_LIQ_PRE if pre else MIN_LIQ) or mc <= 0:
-        return None
+        return no("liquidité")
     if age is not None and age < MIN_AGE_MIN:        # trop récent : à revoir quand il aura l'âge
         return {"young": (MIN_AGE_MIN - age) * 60 + 5}
     h1 = (p.get("priceChange") or {}).get("h1")
     if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):   # déjà parti ou en chute
-        return None
+        return no("pump/chute")
     if vol / mc > MAX_VOL_RATIO:                                    # faux volume probable
-        return None
+        return no("faux volume")
 
     rug = rug_data(mint, pre)
     if rug is None:
-        return None
+        return no("RugCheck danger")
     h, t10, ins = rug["holders"], rug["top10"], rug["insiders"]
     if t10 is not None and t10 > MAX_TOP10:
-        return None
+        return no("top10 trop haut")
 
     info = p.get("info") or {}
     soc = {s.get("type"): safe_url(s.get("url")) for s in (info.get("socials") or [])}
@@ -166,6 +173,8 @@ def safe(fn, *a):
         return fn(*a)
     except Exception as e:
         print(fn.__name__, "error:", e)
+        STATS["erreur API"] += 1
+        LAST_ERR[0] = f"{fn.__name__}: {e}"
 
 
 def mc_now(mint):
@@ -228,6 +237,9 @@ def step():
             SEEN.add(m)
             if t and t["score"] >= MIN_SCORE:
                 CAND[m] = {"t": time.time(), "h0": t["holders"]}
+                STATS["1er passage OK"] += 1
+            elif t:
+                STATS["score bas"] += 1
         time.sleep(1.5)
     for m, c in list(CAND.items()):                   # 2e passage : les holders augmentent-ils ?
         if time.time() - c["t"] < RECHECK_MIN * 60:
@@ -243,6 +255,9 @@ def step():
             FOUND.insert(0, t)
             del FOUND[200:]
             save()
+            STATS["appelés"] += 1
+        else:
+            STATS["écarté à la revérif"] += 1
         time.sleep(1.5)
     track()
     refresh()
@@ -253,6 +268,12 @@ def scanner():
     while True:
         step()
         time.sleep(30)
+
+
+@app.route("/api/debug")
+def debug():
+    return jsonify({"vus": len(SEEN), "en_attente": len(WAIT), "en_reverif": len(CAND),
+                    "compteurs": dict(STATS), "derniere_erreur": LAST_ERR[0]})
 
 
 @app.route("/api/stats")
@@ -312,7 +333,7 @@ async function load(){
  ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`).join("")||"Aucun token pour l'instant...";
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl){flt=fl;load();}});
-async function stats(){const d=await (await fetch("/api/stats")).json();const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}`;}
+async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Diagnostic : ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}</small>`;}
 load();stats();setInterval(load,15000);setInterval(stats,60000);
 </script></body></html>"""
 
