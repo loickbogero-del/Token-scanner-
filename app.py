@@ -42,9 +42,10 @@ def no(reason):
 
 
 def get(url, tries=3):
-    """Appel API avec nouvelles tentatives (limite de requêtes 429, erreur réseau, réponse vide)."""
+    """Appel API avec nouvelles tentatives ; en cas de 429 (trop de requêtes) on attend que la limite retombe."""
     err = "?"
     for i in range(tries):
+        delay = 2 * (i + 1)
         try:
             r = requests.get(url, timeout=10, headers={"accept": "application/json"})
             if r.status_code == 200:
@@ -52,11 +53,50 @@ def get(url, tries=3):
             err = f"HTTP {r.status_code}"
             if r.status_code in (400, 404):      # inutile de réessayer tout de suite
                 break
+            if r.status_code == 429:
+                try:
+                    delay = min(float(r.headers.get("Retry-After") or 0), 45) or 20 * (i + 1)
+                except ValueError:
+                    delay = 20 * (i + 1)
         except Exception as e:
             err = str(e)
         if i < tries - 1:
-            time.sleep(2 * (i + 1))
+            time.sleep(delay)
     raise Exception(f"{url.split('/')[2]} {err}")
+
+
+PAIRS = {}            # token -> (heure, paires DexScreener) : 1 appel pour 30 tokens au lieu de 1 par token
+PAIRS_TTL = 120
+
+
+def prefetch(mints):
+    """Charge les paires de 30 tokens en un seul appel DexScreener."""
+    now = time.time()
+    need = [m for m in mints if not (PAIRS.get(m) and now - PAIRS[m][0] < PAIRS_TTL)]
+    for i in range(0, len(need), 30):
+        chunk = need[i:i + 30]
+        data = safe(get, f"{DEX}/tokens/v1/solana/{','.join(chunk)}")
+        if not isinstance(data, list):
+            continue
+        by = {}
+        for p in data:
+            a = (p.get("baseToken") or {}).get("address")
+            if a and p.get("chainId") == "solana":
+                by.setdefault(a, []).append(p)
+        for m in chunk:
+            PAIRS[m] = (time.time(), by.get(m, []))
+        time.sleep(1)
+    if len(PAIRS) > 2000:
+        for k in [k for k, (t, _) in PAIRS.items() if time.time() - t > 300]:
+            del PAIRS[k]
+
+
+def pairs_of(mint):
+    if not (PAIRS.get(mint) and time.time() - PAIRS[mint][0] < PAIRS_TTL):
+        prefetch([mint])
+    if mint not in PAIRS:
+        raise Exception("dexscreener: paires indisponibles")
+    return PAIRS[mint][1]
 
 
 def safe_url(u):
@@ -155,8 +195,7 @@ def helius_early(pair, creator, pcts):
 
 
 def analyse(mint):
-    r = get(f"{DEX}/latest/dex/tokens/{mint}")
-    pairs = [p for p in (r.get("pairs") or []) if p.get("chainId") == "solana"]
+    pairs = pairs_of(mint)
     if not pairs:
         return no("sans paire")
     p = max(pairs, key=lambda x: (x.get("liquidity") or {}).get("usd", 0))
@@ -200,7 +239,7 @@ def analyse(mint):
     soc = {s.get("type"): safe_url(s.get("url")) for s in (info.get("socials") or [])}
     web = safe_url(((info.get("websites") or [{}])[0]).get("url"))
     sym = p["baseToken"].get("symbol") or "?"
-    n = copies(sym, mint)
+    n = 0
 
     ratio = buys / (buys + sells) if buys + sells else 0.5
     score = min(25, (h or 0) / 20)                                   # plus de holders = plus de confiance
@@ -225,6 +264,8 @@ def analyse(mint):
         score -= 10 if hel["bundlers"] > MAX_BUNDLERS else 0
     if accel is not None:
         score += 8 if accel >= 1.5 else (3 if accel >= 0.8 else -8)  # le rythme accélère ou ralentit
+    if score >= MIN_SCORE:                          # copies : on ne cherche que si le token peut encore passer
+        n = copies(sym, mint)
     if n >= 10:
         score -= 10                                                  # beaucoup de copies
     return {
@@ -367,22 +408,17 @@ def prescreen():
     ready = [m for m, t in PRE.items() if time.time() - t >= MIN_AGE_MIN * 60 + 30]
     for i in range(0, min(len(ready), 300), 30):
         chunk = ready[i:i + 30]
-        data = safe(get, f"{DEX}/tokens/v1/solana/{','.join(chunk)}")
-        if not isinstance(data, list):
-            continue                                   # on réessaie au prochain tour
-        liq = {}
-        for p in data:
-            a = (p.get("baseToken") or {}).get("address")
-            if a:
-                liq[a] = max(liq.get(a, 0), (p.get("liquidity") or {}).get("usd", 0))
+        prefetch(chunk)
         for m in chunk:
+            if m not in PAIRS:
+                continue                               # appel échoué : on réessaie au prochain tour
             del PRE[m]
-            if liq.get(m, 0) >= MIN_LIQ_PRE:
+            liq = max([(p.get("liquidity") or {}).get("usd", 0) for p in PAIRS[m][1]] or [0])
+            if liq >= MIN_LIQ_PRE:
                 if m not in SEEN and m not in WAIT and m not in CAND:
                     WAIT[m] = 0
             else:
                 STATS["flux : liquidité faible"] += 1
-        time.sleep(1)
     for m, t in list(PRE.items()):
         if time.time() - t > 3600:
             del PRE[m]
@@ -393,6 +429,7 @@ def step():
     for m in new_solana_mints():
         if m not in SEEN and m not in WAIT and m not in CAND:
             WAIT[m] = 0                                  # à analyser tout de suite
+    prefetch([m for m, c in CAND.items() if time.time() - c["t"] >= RECHECK_MIN * 60][:MAX_PAR_TOUR])
     for m, c in list(CAND.items()):                   # 2e passage (prioritaire) : les holders augmentent-ils ?
         if time.time() - c["t"] < RECHECK_MIN * 60:
             continue
@@ -416,6 +453,7 @@ def step():
         else:
             STATS["écarté à la revérif"] += 1
         time.sleep(1.5)
+    prefetch([m for m, at in WAIT.items() if time.time() >= at][:MAX_PAR_TOUR])
     n = 0
     for m, at in list(WAIT.items()):
         if time.time() < at:                             # token trop récent : on attend son âge
