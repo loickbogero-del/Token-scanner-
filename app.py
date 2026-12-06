@@ -1,4 +1,4 @@
-mport os, json, time, threading, requ
+import os, json, time, threading, requests
 from collections import Counter
 from flask import Flask, jsonify
 
@@ -13,6 +13,7 @@ MAX_H1_DOWN = -50    # rejet si le prix a perdu plus de 50 % en 1h (chute)
 MAX_VOL_RATIO = 4    # rejet si volume 1h > 4x le market cap (faux volume probable)
 RECHECK_MIN = 5      # minutes avant de revérifier que les holders augmentent
 MIN_GROWTH_PCT_MIN = 1   # croissance minimale des holders : 1 % par minute écoulée
+MAX_PAR_TOUR = 12     # nouveaux tokens analysés par tour (puis retour aux revérifications)
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 DEX = "https://api.dexscreener.com"
 RC = "https://api.rugcheck.xyz/v1/tokens"
@@ -20,6 +21,7 @@ GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 
 app = Flask(__name__)
 STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont rejetés
+RETRY = {}   # nombre de nouvelles tentatives par token
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
 
 
@@ -28,8 +30,22 @@ def no(reason):
     return None
 
 
-def get(url):
-    return requests.get(url, timeout=10).json()
+def get(url, tries=3):
+    """Appel API avec nouvelles tentatives (limite de requêtes 429, erreur réseau, réponse vide)."""
+    err = "?"
+    for i in range(tries):
+        try:
+            r = requests.get(url, timeout=10, headers={"accept": "application/json"})
+            if r.status_code == 200:
+                return r.json()
+            err = f"HTTP {r.status_code}"
+            if r.status_code in (400, 404):      # inutile de réessayer tout de suite
+                break
+        except Exception as e:
+            err = str(e)
+        if i < tries - 1:
+            time.sleep(2 * (i + 1))
+    raise Exception(f"{url.split('/')[2]} {err}")
 
 
 def safe_url(u):
@@ -81,7 +97,7 @@ def rug_data(mint, pre=False):
 def copies(symbol, mint):
     """Nombre d'autres tokens Solana avec le même symbole (copies)."""
     try:
-        ps = get(f"{DEX}/latest/dex/search?q={symbol}").get("pairs") or []
+        ps = get(f"{DEX}/latest/dex/search?q={symbol}", 1).get("pairs") or []
     except Exception:
         return 0
     return len({p["baseToken"]["address"] for p in ps
@@ -177,6 +193,16 @@ def safe(fn, *a):
         LAST_ERR[0] = f"{fn.__name__}: {e}"
 
 
+def try_analyse(m):
+    try:
+        return analyse(m)
+    except Exception as e:
+        print("analyse error:", e)
+        STATS["erreur API"] += 1
+        LAST_ERR[0] = f"analyse: {e}"
+        return {"err": True}
+
+
 def mc_now(mint):
     ps = [p for p in (get(f"{DEX}/latest/dex/tokens/{mint}").get("pairs") or []) if p.get("chainId") == "solana"]
     if not ps:
@@ -226,27 +252,17 @@ def step():
     for m in new_solana_mints():
         if m not in SEEN and m not in WAIT and m not in CAND:
             WAIT[m] = 0                                  # à analyser tout de suite
-    for m, at in list(WAIT.items()):
-        if time.time() < at:                             # token trop récent : on attend son âge
-            continue
-        t = safe(analyse, m)
-        if t and "young" in t:
-            WAIT[m] = time.time() + t["young"]
-        else:
-            del WAIT[m]
-            SEEN.add(m)
-            if t and t["score"] >= MIN_SCORE:
-                CAND[m] = {"t": time.time(), "h0": t["holders"]}
-                STATS["1er passage OK"] += 1
-            elif t:
-                STATS["score bas"] += 1
-        time.sleep(1.5)
-    for m, c in list(CAND.items()):                   # 2e passage : les holders augmentent-ils ?
+    for m, c in list(CAND.items()):                   # 2e passage (prioritaire) : les holders augmentent-ils ?
         if time.time() - c["t"] < RECHECK_MIN * 60:
             continue
         del CAND[m]
-        t = safe(analyse, m)
-        if t and "young" in t:
+        t = try_analyse(m)
+        if t and "err" in t and c.get("n", 0) < 2:       # erreur réseau : on réessaie au prochain tour
+            c["n"] = c.get("n", 0) + 1
+            CAND[m] = c
+            time.sleep(1.5)
+            continue
+        if t and ("young" in t or "err" in t):
             t = None
         h0, h1 = c["h0"], (t or {}).get("holders")
         mins = (time.time() - c["t"]) / 60
@@ -258,6 +274,28 @@ def step():
             STATS["appelés"] += 1
         else:
             STATS["écarté à la revérif"] += 1
+        time.sleep(1.5)
+    n = 0
+    for m, at in list(WAIT.items()):
+        if time.time() < at:                             # token trop récent : on attend son âge
+            continue
+        if n >= MAX_PAR_TOUR:                            # on revient régulièrement aux revérifications
+            break
+        n += 1
+        t = try_analyse(m)
+        if t and "err" in t and RETRY.get(m, 0) < 3:
+            RETRY[m] = RETRY.get(m, 0) + 1
+            WAIT[m] = time.time() + 60                   # erreur réseau ou limite : on réessaie dans 1 min
+        elif t and "young" in t:
+            WAIT[m] = time.time() + t["young"]
+        else:
+            del WAIT[m]
+            SEEN.add(m)
+            if t and "score" in t and t["score"] >= MIN_SCORE:
+                CAND[m] = {"t": time.time(), "h0": t["holders"]}
+                STATS["1er passage OK"] += 1
+            elif t and "score" in t:
+                STATS["score bas"] += 1
         time.sleep(1.5)
     track()
     refresh()
