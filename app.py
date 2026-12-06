@@ -1,4 +1,4 @@
-import os, time, threading, requests
+import os, json, time, threading, requests
 from flask import Flask, jsonify
 
 # ---- Réglages (à ajuster) ----
@@ -6,11 +6,17 @@ MIN_LIQ = 5000       # liquidité minimale en $
 MIN_AGE_MIN = 5      # âge minimal du token en minutes
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
 MIN_SCORE = 55       # score minimal pour afficher un token
+MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
+MAX_H1_DOWN = -50    # rejet si le prix a perdu plus de 50 % en 1h (chute)
+MAX_VOL_RATIO = 4    # rejet si volume 1h > 4x le market cap (faux volume probable)
+RECHECK_MIN = 10     # minutes avant de revérifier que les holders augmentent
+DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 DEX = "https://api.dexscreener.com"
 RC = "https://api.rugcheck.xyz/v1/tokens"
+GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 
 app = Flask(__name__)
-FOUND, SEEN = [], set()
+FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
 
 
 def get(url):
@@ -30,6 +36,14 @@ def new_solana_mints():
                     out.append(t["tokenAddress"])
         except Exception as e:
             print("source error:", e)
+    for kind in ("new_pools", "trending_pools"):   # GeckoTerminal : toutes les nouvelles pools
+        try:
+            for x in get(f"{GECKO}/{kind}").get("data", []):
+                tid = (((x.get("relationships") or {}).get("base_token") or {}).get("data") or {}).get("id", "")
+                if tid.startswith("solana_"):
+                    out.append(tid[len("solana_"):])
+        except Exception as e:
+            print("gecko error:", e)
     return list(dict.fromkeys(out))
 
 
@@ -79,6 +93,11 @@ def analyse(mint):
     age = (time.time() * 1000 - created) / 60000 if created else None
     if liq < MIN_LIQ or mc <= 0 or (age is not None and age < MIN_AGE_MIN):
         return None
+    h1 = (p.get("priceChange") or {}).get("h1")
+    if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):   # déjà parti ou en chute
+        return None
+    if vol / mc > MAX_VOL_RATIO:                                    # faux volume probable
+        return None
 
     rug = rug_data(mint)
     if rug is None:
@@ -101,35 +120,137 @@ def analyse(mint):
     score += min(10, vol / mc * 10)                                  # volume vs market cap
     score += max(0, min(10, (ratio - 0.5) * 40))                     # achats vs ventes
     score += (5 if soc.get("twitter") else 0) + (3 if soc.get("telegram") else 0) + (2 if web else 0)
+    if h and (buys + sells) / h > 15:
+        score -= 10   # peu de holders pour beaucoup de transactions
     if n >= 10:
         score -= 10                                                  # beaucoup de copies
     return {
         "mint": mint, "name": p["baseToken"].get("name"), "symbol": sym,
         "score": max(0, round(score)), "mcap": mc, "liq": liq, "vol": vol,
         "buys": buys, "sells": sells, "age": round(age) if age is not None else None,
-        "holders": h, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
+        "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
         "twitter": soc.get("twitter"), "telegram": soc.get("telegram"), "web": web,
         "axiom": f"https://axiom.trade/meme/{p['pairAddress']}",
         "t": int(time.time()),
     }
 
 
+def save():
+    try:
+        with open(DATA_FILE, "w") as f:
+            json.dump({"found": FOUND, "seen": list(SEEN)[-5000:]}, f)
+    except Exception as e:
+        print("save error:", e)
+
+
+def load():
+    try:
+        with open(DATA_FILE) as f:
+            d = json.load(f)
+        FOUND.extend(d.get("found", []))
+        SEEN.update(d.get("seen", []))
+    except Exception:
+        pass
+
+
+def safe(fn, *a):
+    try:
+        return fn(*a)
+    except Exception as e:
+        print(fn.__name__, "error:", e)
+
+
+def mc_now(mint):
+    ps = [p for p in (get(f"{DEX}/latest/dex/tokens/{mint}").get("pairs") or []) if p.get("chainId") == "solana"]
+    if not ps:
+        return 0
+    p = max(ps, key=lambda x: (x.get("liquidity") or {}).get("usd", 0))
+    return p.get("marketCap") or p.get("fdv") or 0
+
+
+def track():
+    """Relève le market cap 1h et 6h après chaque call."""
+    changed = False
+    for t in FOUND:
+        for key, mins in (("mc_1h", 60), ("mc_6h", 360)):
+            if key not in t and t.get("call") and time.time() - t["call"] >= mins * 60:
+                v = safe(mc_now, t["mint"])
+                if v is not None:
+                    t[key], changed = v, True
+                time.sleep(1)
+    if changed:
+        save()
+
+
+def refresh():
+    """Met à jour le market cap actuel de chaque token appelé (30 tokens par requête)."""
+    mints = [t["mint"] for t in FOUND if t.get("mc_call")]
+    for i in range(0, len(mints), 30):
+        chunk = mints[i:i + 30]
+        data = safe(get, f"{DEX}/tokens/v1/solana/{','.join(chunk)}")
+        if not isinstance(data, list):
+            continue
+        best = {}
+        for p in data:
+            a = (p.get("baseToken") or {}).get("address")
+            liq = lambda x: (x.get("liquidity") or {}).get("usd", 0)
+            if a and (a not in best or liq(p) > liq(best[a])):
+                best[a] = p
+        for t in FOUND:
+            p = best.get(t["mint"])
+            if p and t["mint"] in chunk:
+                mc = p.get("marketCap") or p.get("fdv") or 0
+                t["mc_now"] = mc
+                t["mc_max"] = max(t.get("mc_max", t["mc_call"]), mc)
+        time.sleep(1)
+
+
+def step():
+    for m in new_solana_mints():
+        if m not in SEEN and m not in WAIT and m not in CAND:
+            WAIT[m] = time.time()
+    for m, t0 in list(WAIT.items()):
+        if time.time() - t0 < MIN_AGE_MIN * 60:      # trop récent : on attend
+            continue
+        del WAIT[m]
+        SEEN.add(m)
+        t = safe(analyse, m)
+        if t and t["score"] >= MIN_SCORE:
+            CAND[m] = {"t": time.time(), "h0": t["holders"]}
+        time.sleep(1.5)
+    for m, c in list(CAND.items()):                   # 2e passage : les holders augmentent-ils ?
+        if time.time() - c["t"] < RECHECK_MIN * 60:
+            continue
+        del CAND[m]
+        t = safe(analyse, m)
+        h0, h1 = c["h0"], (t or {}).get("holders")
+        if t and t["score"] >= MIN_SCORE and (h0 is None or h1 is None or h1 >= h0 * 1.1):
+            t.update(call=int(time.time()), mc_call=t["mcap"], h0=h0)
+            FOUND.insert(0, t)
+            del FOUND[200:]
+            save()
+        time.sleep(1.5)
+    track()
+    refresh()
+
+
 def scanner():
+    load()
     while True:
-        for m in new_solana_mints():
-            if m in SEEN:
-                continue
-            SEEN.add(m)
-            try:
-                t = analyse(m)
-            except Exception as e:
-                print("analyse error:", e)
-                continue
-            if t and t["score"] >= MIN_SCORE:
-                FOUND.insert(0, t)
-                del FOUND[200:]
-            time.sleep(1.5)
+        step()
         time.sleep(30)
+
+
+@app.route("/api/stats")
+def stats():
+    out = {"calls": len(FOUND)}
+    for key in ("mc_1h", "mc_6h"):
+        m = sorted(t[key] / t["mc_call"] for t in FOUND if key in t and t.get("mc_call"))
+        n = len(m)
+        out[key] = {"n": n, "up": round(100 * sum(x >= 1 for x in m) / n) if n else None,
+                    "x2": round(100 * sum(x >= 2 for x in m) / n) if n else None,
+                    "median": round(m[n // 2], 2) if n else None}
+    return jsonify(out)
 
 
 @app.route("/api/tokens")
@@ -149,27 +270,34 @@ h1{font-size:20px;margin:4px 0 12px}
 a,button{display:inline-block;background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:8px 12px;
 text-decoration:none;font-size:14px;margin:0 6px 6px 0}
 a.g{background:#30363d}
-</style></head><body><h1>Tokens repérés</h1><div id="l">Analyse en cours...</div>
+.b{display:flex;flex-wrap:wrap;align-items:center}
+.pnl{margin-left:auto;font-size:20px;font-weight:700;padding:0 4px 6px 8px}.up{color:#3fb950}.dn{color:#f85149}
+</style></head><body><h1>Tokens repérés</h1><div id="st" class="c m">Résultats : en attente...</div><div id="l">Analyse en cours...</div>
 <script>
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const f=n=>n>=1e6?(n/1e6).toFixed(1)+"M":n>=1e3?(n/1e3).toFixed(1)+"k":Math.round(n);
 const p=v=>v==null?"?":v.toFixed(1)+"%";
+const pc=(a,b)=>a!=null&&b?Math.round((a/b-1)*100):null;
+const pnl=t=>{const v=pc(t.mc_now,t.mc_call);return v==null?"":`<span class="pnl ${v>=0?"up":"dn"}">${v>=0?"+":""}${v}%</span>`};
+const x=(a,b)=>a!=null&&b?"x"+(a/b).toFixed(2):"...";
 const link=(u,t)=>u?`<a class="g" href="${esc(u)}" target="_blank" rel="noopener">${t}</a>`:"";
 async function load(){
  const d=await (await fetch("/api/tokens")).json();
  document.getElementById("l").innerHTML=d.length?d.map(t=>`<div class="c">
  <div class="r"><b>${esc(t.symbol)} <small>${esc(t.name)}</small></b><span class="s">${t.score}</span></div>
  <div class="m">MC $${f(t.mcap)} · Liq $${f(t.liq)} · Vol 1h $${f(t.vol)} · Âge ${t.age==null?"?":t.age+" min"}</div>
- <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders} · LP ${Math.round(t.lp)}% · Copies ${t.copies}</div>
+ <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${Math.round(t.lp)}% · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
+ <div class="m">Appelé à MC $${t.mc_call?f(t.mc_call):"?"} · Pic ${x(t.mc_max,t.mc_call)} · 1h ${x(t.mc_1h,t.mc_call)} · 6h ${x(t.mc_6h,t.mc_call)}</div>
  <div class="m">${t.buys} achats / ${t.sells} ventes · ${esc(t.mint)}</div>
- <button data-m="${esc(t.mint)}">Copier</button>
+ <div class="b"><button data-m="${esc(t.mint)}">Copier</button>
  <a href="${esc(t.axiom)}" target="_blank" rel="noopener">Axiom</a>
  ${link("https://app.bubblemaps.io/sol/token/"+t.mint,"Bubblemap")}
  ${link("https://rugcheck.xyz/tokens/"+t.mint,"RugCheck")}
- ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}</div>`).join(""):"Aucun token pour l'instant...";
+ ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`).join(""):"Aucun token pour l'instant...";
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);});
-load();setInterval(load,15000);
+async function stats(){const d=await (await fetch("/api/stats")).json();const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}`;}
+load();stats();setInterval(load,15000);setInterval(stats,60000);
 </script></body></html>"""
 
 
