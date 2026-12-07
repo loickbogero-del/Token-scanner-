@@ -10,13 +10,12 @@ except ImportError:
 # ---- Réglages (à ajuster) ----
 MIN_LIQ = 5000       # liquidité minimale en $
 MIN_AGE_MIN = 2      # âge minimal du token en minutes
-USE_TOP10 = False     # True : rejette les tokens dont le top 10 est trop concentré (désactivé)
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
-LOWCAP_MC = 30000     # un token sous 30 000 $ de market cap est un "low cap"
+LOWCAP_MC = 3000     # un token sous 30 000 $ de market cap est un "low cap"
 MIN_LIQ_LOW = 1500    # liquidité minimale pour un low cap
 MIN_SCORE_LOW = 45    # score minimal pour un low cap
 ALLOW_RED = True      # True : les 🔴 sont appelés aussi (ils restent affichés en rouge)
-MAX_AGE_MIN = 2880      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
+MAX_AGE_MIN = 90      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
 MIN_SCORE = 55       # score minimal pour afficher un token
 MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
 MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
@@ -141,8 +140,8 @@ def rug_data(mint, pre=False, hint=None, lowcap=False):
     """Holders, top10, insiders, LP verrouillé. None = token rejeté."""
     r = get(f"{RC}/{mint}/report")
     danger = [x for x in (r.get("risks") or []) if x.get("level") == "danger"]
-    ignore = ([] if USE_TOP10 else ["top 10", "holder", "ownership"]) + (["liquidity", "lp "] if lowcap else [])
-    danger = [x for x in danger if not any(k in (x.get("name") or "").lower() for k in ignore)]   # concentration : affichée, ne bloque pas
+    if lowcap:   # low cap : holders, propriété et liquidité ne bloquent pas (ils restent affichés en couleur)
+        danger = [x for x in danger if not any(k in (x.get("name") or "").lower() for k in ("holder", "ownership", "liquidity", "lp "))]
     if r.get("rugged") or danger:
         return None
     pools, lp = set(), 0
@@ -249,7 +248,7 @@ def analyse(mint):
     if rug is None:
         return no("RugCheck danger")
     h, t10, ins = rug["holders"], rug["top10"], rug["insiders"]
-    if USE_TOP10 and t10 is not None and t10 > MAX_TOP10 and not lowcap:      # un low cap concentré est quand même envoyé (en couleur)
+    if t10 is not None and t10 > MAX_TOP10 and not lowcap:      # un low cap concentré est quand même envoyé (en couleur)
         return no("top10 trop haut")
     dev = rug["dev"]
     if dev is not None and dev > MAX_DEV_REJECT:
@@ -270,7 +269,7 @@ def analyse(mint):
 
     ratio = buys / (buys + sells) if buys + sells else 0.5
     score = min(25, (h or 0) / 20)                                   # plus de holders = plus de confiance
-    score += (8 if t10 is None else (20 if t10 <= 15 else 12)) if USE_TOP10 else 12   # top 10 neutre si désactivé         # top 10 holders
+    score += 8 if t10 is None else (20 if t10 <= 15 else 12)         # top 10 holders
     score += 7 if ins is None else (15 if ins <= 5 else 8 if ins <= 15 else 3 if ins <= 25 else 0)
     score += 10 if (rug["lp"] >= 90 or pre) else 0                            # LP brûlé / verrouillé
     score += min(10, vol / mc * 10)                                  # volume vs market cap
@@ -448,7 +447,7 @@ def ok_score(t):
 def risk_level(t):
     """Même logique que les couleurs de la page : 'red', 'orange', 'green' ou 'blue'."""
     g = t.get
-    n = sum([USE_TOP10 and (g("top10") or 0) > 20, (g("insiders") or 0) > 15, (g("dev") or 0) > 10, (g("snipers") or 0) > 25,
+    n = sum([(g("top10") or 0) > 20, (g("insiders") or 0) > 15, (g("dev") or 0) > 10, (g("snipers") or 0) > 25,
              (g("bundlers") or 0) > 15, g("uniq") is not None and g("uniq") < 50, (g("copies") or 0) >= 10,
              (g("creator_n") or 0) >= 3, (not g("pre")) and g("lp") is not None and g("lp") < 90,
              g("accel") is not None and g("accel") < 0.8, (g("net_max") or 0) >= 8])
@@ -661,6 +660,7 @@ const LBL={green:"🟢 Solide",blue:"🔵 Correct",orange:"🟠 À surveiller",r
 let hideRed=false;
 const risk=t=>{
  const F=[],al=t.alerts&&t.alerts.length;
+ if(t.top10!=null&&t.top10>20)F.push("Top10 "+t.top10.toFixed(0)+"%");
  if(t.insiders!=null&&t.insiders>15)F.push("Insiders "+t.insiders.toFixed(0)+"%");
  if(t.dev!=null&&t.dev>10)F.push("Créateur "+t.dev.toFixed(0)+"%");
  if(t.net_max>=8)F.push("Réseau de "+t.net_max+" wallets liés");
