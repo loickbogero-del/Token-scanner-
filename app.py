@@ -14,7 +14,8 @@ MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
 LOWCAP_MC = 30000     # un token sous 30 000 $ de market cap est un "low cap"
 MIN_LIQ_LOW = 1500    # liquidité minimale pour un low cap
 MIN_SCORE_LOW = 45    # score minimal pour un low cap
-MAX_AGE_MIN = 90      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
+ALLOW_RED = True      # True : les 🔴 sont appelés aussi (ils restent affichés en rouge)
+MAX_AGE_MIN = 2880      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
 MIN_SCORE = 55       # score minimal pour afficher un token
 MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
 MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
@@ -40,6 +41,7 @@ GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 app = Flask(__name__)
 STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont rejetés
 LAST = {"src": 0, "ref": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
+FEED = {"n": 0}   # messages reçus du flux Pump.fun
 RETRY = {}   # nombre de nouvelles tentatives par token
 CREATOR, CREATED, PRE = {}, Counter(), {}   # flux Pump.fun : créateur de chaque token, tokens par créateur, tokens à pré-filtrer
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
@@ -132,10 +134,13 @@ def new_solana_mints():
     return list(dict.fromkeys(out))
 
 
-def rug_data(mint, pre=False, hint=None):
+def rug_data(mint, pre=False, hint=None, lowcap=False):
     """Holders, top10, insiders, LP verrouillé. None = token rejeté."""
     r = get(f"{RC}/{mint}/report")
-    if r.get("rugged") or any(x.get("level") == "danger" for x in (r.get("risks") or [])):
+    danger = [x for x in (r.get("risks") or []) if x.get("level") == "danger"]
+    if lowcap:   # low cap : holders, propriété et liquidité ne bloquent pas (ils restent affichés en couleur)
+        danger = [x for x in danger if not any(k in (x.get("name") or "").lower() for k in ("holder", "ownership", "liquidity", "lp "))]
+    if r.get("rugged") or danger:
         return None
     pools, lp = set(), 0
     for m in r.get("markets") or []:
@@ -237,7 +242,7 @@ def analyse(mint):
     if vol / mc > MAX_VOL_RATIO:                                    # faux volume probable
         return no("faux volume")
 
-    rug = rug_data(mint, pre, CREATOR.get(mint))
+    rug = rug_data(mint, pre, CREATOR.get(mint), lowcap)
     if rug is None:
         return no("RugCheck danger")
     h, t10, ins = rug["holders"], rug["top10"], rug["insiders"]
@@ -395,6 +400,7 @@ def on_feed_message(msg):
     m = d.get("mint")
     if not m:
         return
+    FEED["n"] += 1
     c = d.get("traderPublicKey")
     if d.get("txType") == "create" and c:
         CREATOR[m] = c
@@ -426,6 +432,10 @@ def pump_feed():
 
 def min_liq_for(pre, mc):
     return MIN_LIQ_LOW if 0 < mc <= LOWCAP_MC else (MIN_LIQ_PRE if pre else MIN_LIQ)
+
+
+def can_call(t):
+    return t.get("lowcap") or ALLOW_RED or risk_level(t) != "red"
 
 
 def ok_score(t):
@@ -509,7 +519,7 @@ def step():
             t = None
         h0, h1 = c["h0"], (t or {}).get("holders")
         mins = (time.time() - c["t"]) / 60
-        if t and ok_score(t) and (t["lowcap"] or risk_level(t) != "red") and (h0 is None or h1 is None or h1 >= h0 * (1 + MIN_GROWTH_PCT_MIN * mins / 100)):
+        if t and ok_score(t) and can_call(t) and (h0 is None or h1 is None or h1 >= h0 * (1 + MIN_GROWTH_PCT_MIN * mins / 100)):
             t.update(call=int(time.time()), mc_call=t["mcap"], h0=h0)
             FOUND.insert(0, t)
             del FOUND[200:]
@@ -532,7 +542,7 @@ def step():
             del WAIT[m]
             SEEN.add(m)
             if t and "score" in t and ok_score(t):
-                if t["lowcap"] or risk_level(t) != "red":        # un 🔴 n'est appelé que s'il est low cap
+                if can_call(t):        # un 🔴 n'est appelé que s'il est low cap
                     CAND[m] = {"t": time.time(), "h0": t["holders"]}
                     STATS["1er passage OK"] += 1
                 else:
@@ -560,7 +570,8 @@ def scanner():
 @app.route("/api/debug")
 def debug():
     return jsonify({"vus": len(SEEN), "en_attente": len(WAIT), "en_reverif": len(CAND),
-                    "compteurs": dict(STATS), "derniere_erreur": LAST_ERR[0]})
+                    "compteurs": dict(STATS), "derniere_erreur": LAST_ERR[0],
+                    "flux": FEED["n"], "pre": len(PRE), "ws": websocket is not None})
 
 
 FEATS = {
@@ -681,7 +692,7 @@ async function load(){
  }finally{busy=false}
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl=="nored"){hideRed=!hideRed;e.target.textContent=hideRed?"Afficher les 🔴":"Masquer les 🔴";load();}else if(fl){flt=fl;load();}});
-async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}</small>`;}
+async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : flux Pump.fun ${g.ws?g.flux+" reçus":"INACTIF (installer websocket-client)"} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}</small>`;}
 load();stats();setInterval(load,1000);setInterval(stats,60000);
 </script></body></html>"""
 
