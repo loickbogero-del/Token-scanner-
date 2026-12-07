@@ -9,13 +9,28 @@ except ImportError:
 
 # ---- Réglages (à ajuster) ----
 MIN_LIQ = 5000       # liquidité minimale en $
-MIN_AGE_MIN = 2      # âge minimal du token en minutes
+TRENDING_ONLY = True  # True : seulement les tokens Solana du Trending (GeckoTerminal), analysés dès leur arrivée
+INSTANT_CALL = TRENDING_ONLY   # appel direct après l'analyse, sans revérification
+REANALYSE_MIN = 10    # un token rejeté qui reste en Trending est réanalysé toutes les 10 minutes
+IGNORE = {"So11111111111111111111111111111111111111112", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+          "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"}   # SOL, USDC, USDT
+MIN_AGE_MIN = 0 if TRENDING_ONLY else 2      # âge minimal du token en minutes
+USE_TOP10 = False     # True : rejette les tokens dont le top 10 est trop concentré (désactivé)
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
-LOWCAP_MC = 3000     # un token sous 30 000 $ de market cap est un "low cap"
+LOWCAP_MC = 7000     # un token sous 30 000 $ de market cap est un "low cap"
 MIN_LIQ_LOW = 1500    # liquidité minimale pour un low cap
 MIN_SCORE_LOW = 45    # score minimal pour un low cap
+MIN_TX_5M = 5         # activité minimale sur 5 minutes : transactions...
+MIN_VOL_5M = 150      # ... et volume en $ (sinon le token est considéré comme mort)
+MIN_ACCEL = 0.25      # rejet si l'activité des 5 dernières minutes est tombée sous 25 % du rythme de l'heure
+MAX_DROP_M5 = -25     # un token qui perd 25 % ou plus en 5 min est appelé, mais affiché en 🔴
+MIN_HISTORY_MIN = 2   # âge minimal (minutes) avant de juger l'activité d'un token ; seuils réduits proportionnellement sous 5 min
+MAX_DROP_H6 = -60     # rejet si le prix a perdu plus de 60 % en 6 h
+MAX_DROP_H24 = -75    # rejet si le prix a perdu plus de 75 % en 24 h
+TRADE_USD = 100       # taille d'achat de référence pour mesurer l'impact sur le prix
+MAX_IMPACT = 15       # rejet si un achat de 100 $ déplace le prix de plus de 15 % (liquidité trop fine)
 ALLOW_RED = True      # True : les 🔴 sont appelés aussi (ils restent affichés en rouge)
-MAX_AGE_MIN = 90      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
+MAX_AGE_MIN = 2880      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
 MIN_SCORE = 55       # score minimal pour afficher un token
 MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
 MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
@@ -44,6 +59,7 @@ STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont reje
 LAST = {"src": 0, "ref": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
 REJ = []   # derniers tokens écartés à la revérification (pour comprendre pourquoi)
 FEED = {"n": 0}   # messages reçus du flux Pump.fun
+SEEN_AT = {}   # token -> heure de sa dernière analyse
 RETRY = {}   # nombre de nouvelles tentatives par token
 CREATOR, CREATED, PRE = {}, Counter(), {}   # flux Pump.fun : créateur de chaque token, tokens par créateur, tokens à pré-filtrer
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
@@ -118,18 +134,21 @@ def safe_url(u):
 
 def new_solana_mints():
     out = []
-    for path in ("/token-profiles/latest/v1", "/token-boosts/latest/v1"):
-        try:
-            for t in get(DEX + path):
-                if t.get("chainId") == "solana":
-                    out.append(t["tokenAddress"])
-        except Exception as e:
-            print("source error:", e)
-    for kind in ("new_pools", "trending_pools", "dexes/pump-fun/pools"):   # GeckoTerminal : toutes les nouvelles pools
+    if not TRENDING_ONLY:
+        for path in ("/token-profiles/latest/v1", "/token-boosts/latest/v1"):
+            try:
+                for t in get(DEX + path):
+                    if t.get("chainId") == "solana":
+                        out.append(t["tokenAddress"])
+            except Exception as e:
+                print("source error:", e)
+    kinds = (("trending_pools?duration=5m", "trending_pools?duration=5m&page=2", "trending_pools?duration=1h")
+             if TRENDING_ONLY else ("new_pools", "trending_pools", "dexes/pump-fun/pools"))
+    for kind in kinds:
         try:
             for x in get(f"{GECKO}/{kind}").get("data", []):
                 tid = (((x.get("relationships") or {}).get("base_token") or {}).get("data") or {}).get("id", "")
-                if tid.startswith("solana_"):
+                if tid.startswith("solana_") and tid[len("solana_"):] not in IGNORE:
                     out.append(tid[len("solana_"):])
         except Exception as e:
             print("gecko error:", e)
@@ -140,8 +159,8 @@ def rug_data(mint, pre=False, hint=None, lowcap=False):
     """Holders, top10, insiders, LP verrouillé. None = token rejeté."""
     r = get(f"{RC}/{mint}/report")
     danger = [x for x in (r.get("risks") or []) if x.get("level") == "danger"]
-    if lowcap:   # low cap : holders, propriété et liquidité ne bloquent pas (ils restent affichés en couleur)
-        danger = [x for x in danger if not any(k in (x.get("name") or "").lower() for k in ("holder", "ownership", "liquidity", "lp "))]
+    ignore = ([] if USE_TOP10 else ["top 10", "holder", "ownership"]) + (["liquidity", "lp "] if lowcap else [])
+    danger = [x for x in danger if not any(k in (x.get("name") or "").lower() for k in ignore)]   # concentration : affichée, ne bloque pas
     if r.get("rugged") or danger:
         return None
     pools, lp = set(), 0
@@ -230,7 +249,10 @@ def analyse(mint):
     age = (time.time() * 1000 - created) / 60000 if created else None
     v5 = (p.get("volume") or {}).get("m5", 0)
     win = min(age, 60) if age else 60
-    accel = (v5 / 5) / (vol / win) if vol and win else None      # > 1 : le rythme s'accélère
+    tx5 = (p.get("txns") or {}).get("m5") or {}
+    n5 = (tx5.get("buys") or 0) + (tx5.get("sells") or 0)
+    pc = p.get("priceChange") or {}
+    accel = (v5 / min(5, win)) / (vol / win) if vol and win else None      # > 1 : le rythme s'accélère
     lowcap = 0 < mc <= LOWCAP_MC
     if liq < min_liq_for(pre, mc) or mc <= 0:
         return no("liquidité")
@@ -243,12 +265,17 @@ def analyse(mint):
         return no("pump/chute")
     if vol / mc > MAX_VOL_RATIO:                                    # faux volume probable
         return no("faux volume")
+    d = dead_reason(p, age)
+    if d:
+        return no(d)
+    if accel is not None and accel < MIN_ACCEL:
+        return no("volume qui s'éteint")
 
     rug = rug_data(mint, pre, CREATOR.get(mint), lowcap)
     if rug is None:
         return no("RugCheck danger")
     h, t10, ins = rug["holders"], rug["top10"], rug["insiders"]
-    if t10 is not None and t10 > MAX_TOP10 and not lowcap:      # un low cap concentré est quand même envoyé (en couleur)
+    if USE_TOP10 and t10 is not None and t10 > MAX_TOP10 and not lowcap:      # un low cap concentré est quand même envoyé (en couleur)
         return no("top10 trop haut")
     dev = rug["dev"]
     if dev is not None and dev > MAX_DEV_REJECT:
@@ -269,7 +296,7 @@ def analyse(mint):
 
     ratio = buys / (buys + sells) if buys + sells else 0.5
     score = min(25, (h or 0) / 20)                                   # plus de holders = plus de confiance
-    score += 8 if t10 is None else (20 if t10 <= 15 else 12)         # top 10 holders
+    score += (8 if t10 is None else (20 if t10 <= 15 else 12)) if USE_TOP10 else 12   # top 10 neutre si désactivé         # top 10 holders
     score += 7 if ins is None else (15 if ins <= 5 else 8 if ins <= 15 else 3 if ins <= 25 else 0)
     score += 10 if (rug["lp"] >= 90 or pre) else 0                            # LP brûlé / verrouillé
     score += min(10, vol / mc * 10)                                  # volume vs market cap
@@ -300,7 +327,8 @@ def analyse(mint):
         "mint": mint, "name": p["baseToken"].get("name"), "symbol": sym,
         "score": max(0, min(100, round(score))), "mcap": mc, "liq": liq, "vol": vol,
         "buys": buys, "sells": sells, "age": round(age) if age is not None else None,
-        "pre": pre, "lowcap": lowcap, "net_max": rug["net_max"], "net_wallets": rug["net_wallets"], "dev": dev, "smart": smart, "uniq": uniq, "accel": round(accel, 2) if accel is not None else None,
+        "pre": pre, "lowcap": lowcap, "impact": round(200 * TRADE_USD / liq, 1) if liq else None,
+        "tx5": n5, "vol5": v5, "pc5": pc.get("m5"), "pc6": pc.get("h6"), "net_max": rug["net_max"], "net_wallets": rug["net_wallets"], "dev": dev, "smart": smart, "uniq": uniq, "accel": round(accel, 2) if accel is not None else None,
         "snipers": hel and hel["snipers"], "bundlers": hel and hel["bundlers"], "creator_n": created_n or None,
         "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
         "twitter": soc.get("twitter"), "telegram": soc.get("telegram"), "web": web,
@@ -391,6 +419,9 @@ def refresh():
                 lq = (p.get("liquidity") or {}).get("usd", 0)
                 t["alerts"] = ([f"liquidité {round((lq / t['liq'] - 1) * 100)} %"] if t.get("liq") and lq < 0.7 * t["liq"] else []) \
                     + (["-50 % depuis le pic"] if mc < 0.5 * t["mc_max"] else [])
+                tx = (p.get("txns") or {}).get("m5")
+                if tx is not None and (tx.get("buys") or 0) + (tx.get("sells") or 0) == 0:
+                    t["alerts"].append("plus d'activité (token mort ?)")
         time.sleep(1)
 
 
@@ -432,6 +463,22 @@ def pump_feed():
         time.sleep(5)
 
 
+def dead_reason(p, age=None):
+    """Tokens morts ou qui s'éteignent : plus d'activité récente, prix effondré, liquidité trop fine."""
+    tx5 = (p.get("txns") or {}).get("m5") or {}
+    n5 = (tx5.get("buys") or 0) + (tx5.get("sells") or 0)
+    v5 = (p.get("volume") or {}).get("m5") or 0
+    liq = (p.get("liquidity") or {}).get("usd") or 0
+    pc = p.get("priceChange") or {}
+    w = 5 if age is None else min(5, age)             # minutes d'historique réellement disponibles
+    if (age is None or age >= MIN_HISTORY_MIN) and (n5 < MIN_TX_5M * w / 5 or v5 < MIN_VOL_5M * w / 5):
+        return "mort (plus d'activité)"
+    if (pc.get("h6") is not None and pc["h6"] < MAX_DROP_H6) or (pc.get("h24") is not None and pc["h24"] < MAX_DROP_H24):
+        return "effondré"
+    if liq and 200 * TRADE_USD / liq > MAX_IMPACT:        # impact ≈ achat / (liquidité / 2)
+        return "liquidité trop fine"
+
+
 def min_liq_for(pre, mc):
     return MIN_LIQ_LOW if 0 < mc <= LOWCAP_MC else (MIN_LIQ_PRE if pre else MIN_LIQ)
 
@@ -447,11 +494,11 @@ def ok_score(t):
 def risk_level(t):
     """Même logique que les couleurs de la page : 'red', 'orange', 'green' ou 'blue'."""
     g = t.get
-    n = sum([(g("top10") or 0) > 20, (g("insiders") or 0) > 15, (g("dev") or 0) > 10, (g("snipers") or 0) > 25,
+    n = sum([USE_TOP10 and (g("top10") or 0) > 20, (g("insiders") or 0) > 15, (g("dev") or 0) > 10, (g("snipers") or 0) > 25,
              (g("bundlers") or 0) > 15, g("uniq") is not None and g("uniq") < 50, (g("copies") or 0) >= 10,
-             (g("creator_n") or 0) >= 3, (not g("pre")) and g("lp") is not None and g("lp") < 90,
+             (g("creator_n") or 0) >= 3, (g("impact") or 0) > 5, (g("pc5") is not None and g("pc5") <= MAX_DROP_M5), (not g("pre")) and g("lp") is not None and g("lp") < 90,
              g("accel") is not None and g("accel") < 0.8, (g("net_max") or 0) >= 8])
-    crit = (g("net_max") or 0) >= 15 or (g("dev") or 0) > 20 or (g("snipers") or 0) > 40 or (g("uniq") is not None and g("uniq") < 35)
+    crit = (g("pc5") is not None and g("pc5") <= MAX_DROP_M5) or (g("net_max") or 0) >= 15 or (g("dev") or 0) > 20 or (g("snipers") or 0) > 40 or (g("uniq") is not None and g("uniq") < 35)
     return "red" if crit or n >= 3 else ("orange" if n else ("green" if g("score", 0) >= 75 else "blue"))
 
 
@@ -469,6 +516,7 @@ def cheap_reject(p):
     created = p.get("pairCreatedAt")
     if created and (time.time() * 1000 - created) / 60000 > MAX_AGE_MIN:
         return "trop ancien"
+    return dead_reason(p, (time.time() * 1000 - created) / 60000 if created else None)
     h1 = (p.get("priceChange") or {}).get("h1")
     if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):
         return "pump/chute"
@@ -503,9 +551,13 @@ def step():
     prescreen()
     if time.time() - LAST["src"] >= 20:                  # sources interrogées toutes les 20 s
         LAST["src"] = time.time()
+        called = {t["mint"] for t in FOUND}
         for m in new_solana_mints():
-            if m not in SEEN and m not in WAIT and m not in CAND:
-                WAIT[m] = 0                              # à analyser tout de suite
+            if m in WAIT or m in CAND or m in called:
+                continue
+            if m in SEEN and (not TRENDING_ONLY or time.time() - SEEN_AT.get(m, 0) < REANALYSE_MIN * 60):
+                continue
+            WAIT[m] = 0                                  # à analyser tout de suite
     prefetch([m for m, c in CAND.items() if time.time() - c["t"] >= RECHECK_MIN * 60][:MAX_PAR_TOUR])
     for m, c in list(CAND.items()):                   # 2e passage (prioritaire) : les holders augmentent-ils ?
         if time.time() - c["t"] < RECHECK_MIN * 60:
@@ -550,10 +602,18 @@ def step():
         else:
             del WAIT[m]
             SEEN.add(m)
+            SEEN_AT[m] = time.time()
             if t and "score" in t and ok_score(t):
                 if can_call(t):        # un 🔴 n'est appelé que s'il est low cap
-                    CAND[m] = {"t": time.time(), "h0": t["holders"]}
-                    STATS["1er passage OK"] += 1
+                    if INSTANT_CALL:                 # appel direct, sans revérification
+                        t.update(call=int(time.time()), mc_call=t["mcap"], h0=t["holders"])
+                        FOUND.insert(0, t)
+                        del FOUND[200:]
+                        save()
+                        STATS["appelés"] += 1
+                    else:
+                        CAND[m] = {"t": time.time(), "h0": t["holders"]}
+                        STATS["1er passage OK"] += 1
                 else:
                     STATS["rouge (non appelé)"] += 1
             elif t and "score" in t:
@@ -580,7 +640,7 @@ def scanner():
 def debug():
     return jsonify({"vus": len(SEEN), "en_attente": len(WAIT), "en_reverif": len(CAND),
                     "compteurs": dict(STATS), "derniere_erreur": LAST_ERR[0],
-                    "flux": FEED["n"], "pre": len(PRE), "ws": websocket is not None, "rej": REJ})
+                    "flux": FEED["n"], "mode": "trending" if TRENDING_ONLY else "complet", "pre": len(PRE), "ws": websocket is not None, "rej": REJ})
 
 
 FEATS = {
@@ -660,9 +720,11 @@ const LBL={green:"🟢 Solide",blue:"🔵 Correct",orange:"🟠 À surveiller",r
 let hideRed=false;
 const risk=t=>{
  const F=[],al=t.alerts&&t.alerts.length;
- if(t.top10!=null&&t.top10>20)F.push("Top10 "+t.top10.toFixed(0)+"%");
+ const fall=t.pc5!=null&&t.pc5<=-25;
+ if(fall)F.push("Chute en cours ("+t.pc5+"% en 5 min)");
  if(t.insiders!=null&&t.insiders>15)F.push("Insiders "+t.insiders.toFixed(0)+"%");
  if(t.dev!=null&&t.dev>10)F.push("Créateur "+t.dev.toFixed(0)+"%");
+ if(t.impact>5)F.push("Liquidité fine (impact "+t.impact+"%)");
  if(t.net_max>=8)F.push("Réseau de "+t.net_max+" wallets liés");
  if(t.snipers>25)F.push("Snipers≈ "+t.snipers.toFixed(0)+"%");
  if(t.bundlers>15)F.push("Bundlers≈ "+t.bundlers.toFixed(0)+"%");
@@ -672,7 +734,7 @@ const risk=t=>{
  if(!t.pre&&t.lp!=null&&t.lp<90)F.push("LP non verrouillé");
  if(t.accel!=null&&t.accel<0.8)F.push("Rythme qui ralentit");
  if(al)F.push("⚠ "+t.alerts.join(", "));
- const crit=t.net_max>=15||t.dev>20||t.snipers>40||(t.uniq!=null&&t.uniq<35)||al;
+ const crit=fall||t.net_max>=15||t.dev>20||t.snipers>40||(t.uniq!=null&&t.uniq<35)||al;
  const lvl=(crit||F.length>=3)?"red":F.length?"orange":(t.score>=75?"green":"blue");
  return {lvl,F};
 };
@@ -691,6 +753,7 @@ async function load(){
  <div class="m">MC $${f(t.mcap)} · Liq $${f(t.liq)} · Vol 1h $${f(t.vol)} · Âge ${t.age==null?"?":t.age+" min"}</div>
  <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${t.pre?"courbe":Math.round(t.lp)+"%"} · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
  <div class="m">Dev ${p(t.dev)} · Réseaux liés ${t.net_max==null?"?":t.net_max+" wallets"} · Smart wallets ${t.smart||0} · Snipers≈ ${p(t.snipers)} · Bundlers≈ ${p(t.bundlers)} · Wallets uniques ${t.uniq==null?"?":t.uniq+"%"} · Accél. ${t.accel==null?"?":"x"+t.accel.toFixed(1)}${t.creator_n?" · Créateur : "+t.creator_n+" tokens":""}</div>
+ <div class="m">Activité 5 min : ${t.tx5==null?"?":t.tx5} tx · $${t.vol5==null?"?":f(t.vol5)} · Prix 5 min ${t.pc5==null?"?":t.pc5+"%"} · 6 h ${t.pc6==null?"?":t.pc6+"%"} · Impact d'un achat de 100 $ ≈ ${t.impact==null?"?":t.impact+"%"}</div>
  <div class="m">Appelé à MC $${t.mc_call?f(t.mc_call):"?"} · Pic ${x(t.mc_max,t.mc_call)} · 1h ${x(t.mc_1h,t.mc_call)} · 6h ${x(t.mc_6h,t.mc_call)}</div>
  <div class="m">${t.buys} achats / ${t.sells} ventes · ${esc(t.mint)}</div>
  <div class="b"><button data-m="${esc(t.mint)}">Copier</button>
@@ -701,7 +764,7 @@ async function load(){
  }finally{busy=false}
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl=="nored"){hideRed=!hideRed;e.target.textContent=hideRed?"Afficher les 🔴":"Masquer les 🔴";load();}else if(fl){flt=fl;load();}});
-async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : flux Pump.fun ${g.ws?g.flux+" reçus":"INACTIF (installer websocket-client)"} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
+async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.mode=="trending"?"Mode Trending (GeckoTerminal)":"flux Pump.fun "+(g.ws?g.flux+" reçus":"INACTIF")} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
 load();stats();setInterval(load,1000);setInterval(stats,60000);
 </script></body></html>"""
 
@@ -713,5 +776,6 @@ def home():
 
 if __name__ == "__main__":
     threading.Thread(target=scanner, daemon=True).start()
-    threading.Thread(target=pump_feed, daemon=True).start()
+    if not TRENDING_ONLY:
+        threading.Thread(target=pump_feed, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
