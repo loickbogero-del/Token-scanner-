@@ -1,5 +1,6 @@
 import os, json, time, threading, requests
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, jsonify
 try:
     import websocket      # pip install websocket-client (flux Pump.fun en direct)
@@ -8,19 +9,22 @@ except ImportError:
 
 # ---- Réglages (à ajuster) ----
 MIN_LIQ = 5000       # liquidité minimale en $
-MIN_AGE_MIN = 3      # âge minimal du token en minutes
+MIN_AGE_MIN = 2      # âge minimal du token en minutes
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
 MIN_SCORE = 55       # score minimal pour afficher un token
 MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
 MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
 MAX_H1_DOWN = -50    # rejet si le prix a perdu plus de 50 % en 1h (chute)
 MAX_VOL_RATIO = 4    # rejet si volume 1h > 4x le market cap (faux volume probable)
-RECHECK_MIN = 5      # minutes avant de revérifier que les holders augmentent
+RECHECK_MIN = 3      # minutes avant de revérifier que les holders augmentent
 MIN_GROWTH_PCT_MIN = 1   # croissance minimale des holders : 1 % par minute écoulée
-MAX_PAR_TOUR = 20     # nouveaux tokens analysés par tour (puis retour aux revérifications)
+MAX_PAR_TOUR = 40     # nouveaux tokens analysés par tour (puis retour aux revérifications)
 MAX_DEV = 10          # % max détenu par le créateur avant pénalité
 MAX_DEV_REJECT = 30   # rejet si le créateur détient plus de 30 %
 MAX_SNIPERS = 25      # % max détenu par les snipers (estimation Helius)
+MAX_NETWORK = 15      # rejet si un réseau de wallets liés compte 15 wallets ou plus (cf. Bubblemap)
+REFRESH_SEC = 5       # rafraîchissement des prix des tokens appelés
+REFRESH_MAX = 60      # nombre de tokens appelés rafraîchis (les plus récents)
 MAX_BUNDLERS = 15     # % max détenu par les bundlers (estimation Helius)
 HELIUS = os.environ.get("HELIUS_API_KEY")      # optionnel : snipers, bundlers, wallets uniques
 SMART = {w.strip() for w in os.environ.get("SMART_WALLETS", "").split(",") if w.strip()}   # wallets à suivre
@@ -144,7 +148,12 @@ def rug_data(mint, pre=False, hint=None):
         for k in (h.get("owner"), h.get("address")):
             if k:
                 pcts[k] = max(pcts.get(k, 0), h.get("pct", 0))
+    nets = r.get("insiderNetworks")
+    has_net = nets is not None or "graphInsidersDetected" in r
+    sizes = [n.get("size", 0) for n in (nets or [])]
     return {
+        "net_max": max(sizes or [0]) if has_net else None,      # plus gros réseau de wallets liés
+        "net_wallets": sum(sizes) if has_net else None,
         "creator": creator, "pcts": pcts, "owners": set(pcts),
         "dev": pcts.get(creator, 0) if holders else None,       # part du supply détenue par le créateur
         "holders": r.get("totalHolders"),
@@ -230,6 +239,8 @@ def analyse(mint):
     dev = rug["dev"]
     if dev is not None and dev > MAX_DEV_REJECT:
         return no("créateur détient trop")
+    if rug["net_max"] is not None and rug["net_max"] >= MAX_NETWORK:
+        return no("réseau de wallets liés")
     pair, swappers, uniq, hel = p.get("pairAddress"), set(), None, None
     if HELIUS and pair:
         swappers, uniq = safe(helius_swappers, pair) or (set(), None)
@@ -252,6 +263,8 @@ def analyse(mint):
     score += (5 if soc.get("twitter") else 0) + (3 if soc.get("telegram") else 0) + (2 if web else 0)
     if h and (buys + sells) / h > 15:
         score -= 10   # peu de holders pour beaucoup de transactions
+    if rug["net_max"] is not None and rug["net_max"] >= 8:
+        score -= 15                                                  # gros réseau de wallets liés
     score += min(15, smart * 8)                                      # smart wallets présents
     if dev is not None:
         score += 5 if dev <= 5 else (-10 if dev > MAX_DEV else 0)    # part du créateur
@@ -273,7 +286,7 @@ def analyse(mint):
         "mint": mint, "name": p["baseToken"].get("name"), "symbol": sym,
         "score": max(0, min(100, round(score))), "mcap": mc, "liq": liq, "vol": vol,
         "buys": buys, "sells": sells, "age": round(age) if age is not None else None,
-        "pre": pre, "dev": dev, "smart": smart, "uniq": uniq, "accel": round(accel, 2) if accel is not None else None,
+        "pre": pre, "net_max": rug["net_max"], "net_wallets": rug["net_wallets"], "dev": dev, "smart": smart, "uniq": uniq, "accel": round(accel, 2) if accel is not None else None,
         "snipers": hel and hel["snipers"], "bundlers": hel and hel["bundlers"], "creator_n": created_n or None,
         "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
         "twitter": soc.get("twitter"), "telegram": soc.get("telegram"), "web": web,
@@ -343,7 +356,7 @@ def track():
 
 def refresh():
     """Met à jour le market cap actuel de chaque token appelé (30 tokens par requête)."""
-    mints = [t["mint"] for t in FOUND if t.get("mc_call")]
+    mints = [t["mint"] for t in FOUND if t.get("mc_call")][:REFRESH_MAX]
     for i in range(0, len(mints), 30):
         chunk = mints[i:i + 30]
         data = safe(get, f"{DEX}/tokens/v1/solana/{','.join(chunk)}")
@@ -447,7 +460,7 @@ def prescreen():
 
 def step():
     prescreen()
-    if time.time() - LAST["src"] >= 30:                  # sources interrogées toutes les 30 s
+    if time.time() - LAST["src"] >= 20:                  # sources interrogées toutes les 20 s
         LAST["src"] = time.time()
         for m in new_solana_mints():
             if m not in SEEN and m not in WAIT and m not in CAND:
@@ -478,8 +491,9 @@ def step():
         time.sleep(1)
     ready = sorted([m for m, at in WAIT.items() if time.time() >= at], key=best_liq, reverse=True)[:MAX_PAR_TOUR]
     prefetch(ready)                                      # les plus liquides d'abord ; puis retour aux revérifications
-    for m in ready:
-        t = try_analyse(m)
+    with ThreadPoolExecutor(max_workers=6) as ex:        # 6 analyses en même temps (RugCheck est lent)
+        results = list(ex.map(try_analyse, ready))
+    for m, t in zip(ready, results):
         if t and "err" in t and RETRY.get(m, 0) < 3:
             RETRY[m] = RETRY.get(m, 0) + 1
             WAIT[m] = time.time() + 60                   # erreur réseau ou limite : on réessaie dans 1 min
@@ -493,9 +507,8 @@ def step():
                 STATS["1er passage OK"] += 1
             elif t and "score" in t:
                 STATS["score bas"] += 1
-        time.sleep(1)
     track()
-    if time.time() - LAST["ref"] >= 30:
+    if time.time() - LAST["ref"] >= REFRESH_SEC:
         LAST["ref"] = time.time()
         refresh()
 
@@ -509,7 +522,7 @@ def scanner():
     load()
     while True:
         step()
-        time.sleep(3 if backlog() else 15)
+        time.sleep(2)
 
 
 @app.route("/api/debug")
@@ -597,6 +610,7 @@ const risk=t=>{
  if(t.top10!=null&&t.top10>20)F.push("Top10 "+t.top10.toFixed(0)+"%");
  if(t.insiders!=null&&t.insiders>15)F.push("Insiders "+t.insiders.toFixed(0)+"%");
  if(t.dev!=null&&t.dev>10)F.push("Créateur "+t.dev.toFixed(0)+"%");
+ if(t.net_max>=8)F.push("Réseau de "+t.net_max+" wallets liés");
  if(t.snipers>25)F.push("Snipers≈ "+t.snipers.toFixed(0)+"%");
  if(t.bundlers>15)F.push("Bundlers≈ "+t.bundlers.toFixed(0)+"%");
  if(t.uniq!=null&&t.uniq<50)F.push("Peu de wallets différents ("+t.uniq+"%)");
@@ -605,18 +619,25 @@ const risk=t=>{
  if(!t.pre&&t.lp!=null&&t.lp<90)F.push("LP non verrouillé");
  if(t.accel!=null&&t.accel<0.8)F.push("Rythme qui ralentit");
  if(al)F.push("⚠ "+t.alerts.join(", "));
- const crit=t.dev>20||t.snipers>40||(t.uniq!=null&&t.uniq<35)||al;
+ const crit=t.net_max>=15||t.dev>20||t.snipers>40||(t.uniq!=null&&t.uniq<35)||al;
  const lvl=(crit||F.length>=3)?"red":F.length?"orange":(t.score>=75?"green":"blue");
  return {lvl,F};
 };
+let busy=false,last="";
 async function load(){
- const d=await (await fetch("/api/tokens")).json();
+ if(busy)return;busy=true;
+ try{
+ const raw=await (await fetch("/api/tokens")).text();
+ const key=raw+flt+hideRed;
+ if(key===last)return;
+ last=key;
+ const d=JSON.parse(raw);
  document.getElementById("l").innerHTML=d.filter(t=>(flt=="all"||(flt=="pre"?t.pre:!t.pre))&&!(hideRed&&risk(t).lvl=="red")).map(t=>{const r=risk(t);return `<div class="c ${r.lvl}">
  <div class="r"><b>${esc(t.symbol)} <small>${esc(t.name)} · ${t.pre?"Pré-migration":"Migré"}</small></b><span class="s s-${r.lvl}">${t.score}</span></div>
  <div class="m" style="color:${COL[r.lvl]}">${LBL[r.lvl]} — ${r.F.length?esc(r.F.join(" · ")):"aucun signal de risque"}</div>
  <div class="m">MC $${f(t.mcap)} · Liq $${f(t.liq)} · Vol 1h $${f(t.vol)} · Âge ${t.age==null?"?":t.age+" min"}</div>
  <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${t.pre?"courbe":Math.round(t.lp)+"%"} · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
- <div class="m">Dev ${p(t.dev)} · Smart wallets ${t.smart||0} · Snipers≈ ${p(t.snipers)} · Bundlers≈ ${p(t.bundlers)} · Wallets uniques ${t.uniq==null?"?":t.uniq+"%"} · Accél. ${t.accel==null?"?":"x"+t.accel.toFixed(1)}${t.creator_n?" · Créateur : "+t.creator_n+" tokens":""}</div>
+ <div class="m">Dev ${p(t.dev)} · Réseaux liés ${t.net_max==null?"?":t.net_max+" wallets"} · Smart wallets ${t.smart||0} · Snipers≈ ${p(t.snipers)} · Bundlers≈ ${p(t.bundlers)} · Wallets uniques ${t.uniq==null?"?":t.uniq+"%"} · Accél. ${t.accel==null?"?":"x"+t.accel.toFixed(1)}${t.creator_n?" · Créateur : "+t.creator_n+" tokens":""}</div>
  <div class="m">Appelé à MC $${t.mc_call?f(t.mc_call):"?"} · Pic ${x(t.mc_max,t.mc_call)} · 1h ${x(t.mc_1h,t.mc_call)} · 6h ${x(t.mc_6h,t.mc_call)}</div>
  <div class="m">${t.buys} achats / ${t.sells} ventes · ${esc(t.mint)}</div>
  <div class="b"><button data-m="${esc(t.mint)}">Copier</button>
@@ -624,10 +645,11 @@ async function load(){
  ${link("https://app.bubblemaps.io/sol/token/"+t.mint,"Bubblemap")}
  ${link("https://rugcheck.xyz/tokens/"+t.mint,"RugCheck")}
  ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`}).join("")||"Aucun token pour l'instant...";
+ }finally{busy=false}
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl=="nored"){hideRed=!hideRed;e.target.textContent=hideRed?"Afficher les 🔴":"Masquer les 🔴";load();}else if(fl){flt=fl;load();}});
 async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}</small>`;}
-load();stats();setInterval(load,15000);setInterval(stats,60000);
+load();stats();setInterval(load,1000);setInterval(stats,60000);
 </script></body></html>"""
 
 
