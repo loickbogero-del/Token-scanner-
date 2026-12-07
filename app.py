@@ -17,7 +17,7 @@ MAX_H1_DOWN = -50    # rejet si le prix a perdu plus de 50 % en 1h (chute)
 MAX_VOL_RATIO = 4    # rejet si volume 1h > 4x le market cap (faux volume probable)
 RECHECK_MIN = 5      # minutes avant de revérifier que les holders augmentent
 MIN_GROWTH_PCT_MIN = 1   # croissance minimale des holders : 1 % par minute écoulée
-MAX_PAR_TOUR = 12     # nouveaux tokens analysés par tour (puis retour aux revérifications)
+MAX_PAR_TOUR = 20     # nouveaux tokens analysés par tour (puis retour aux revérifications)
 MAX_DEV = 10          # % max détenu par le créateur avant pénalité
 MAX_DEV_REJECT = 30   # rejet si le créateur détient plus de 30 %
 MAX_SNIPERS = 25      # % max détenu par les snipers (estimation Helius)
@@ -31,6 +31,7 @@ GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 
 app = Flask(__name__)
 STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont rejetés
+LAST = {"src": 0, "ref": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
 RETRY = {}   # nombre de nouvelles tentatives par token
 CREATOR, CREATED, PRE = {}, Counter(), {}   # flux Pump.fun : créateur de chaque token, tokens par créateur, tokens à pré-filtrer
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
@@ -403,6 +404,24 @@ def pump_feed():
         time.sleep(5)
 
 
+def best_liq(m):
+    return max([(p.get("liquidity") or {}).get("usd", 0) for p in PAIRS.get(m, (0, []))[1]] or [0])
+
+
+def cheap_reject(p):
+    """Filtres qui n'ont besoin que des données DexScreener (avant d'appeler RugCheck)."""
+    pre = (p.get("dexId") or "").lower() == "pumpfun"
+    liq = (p.get("liquidity") or {}).get("usd", 0)
+    mc = p.get("marketCap") or p.get("fdv") or 0
+    if liq < (MIN_LIQ_PRE if pre else MIN_LIQ) or mc <= 0:
+        return "liquidité"
+    h1 = (p.get("priceChange") or {}).get("h1")
+    if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):
+        return "pump/chute"
+    if (p.get("volume") or {}).get("h1", 0) / mc > MAX_VOL_RATIO:
+        return "faux volume"
+
+
 def prescreen():
     """Filtre rapide (30 tokens par requête DexScreener) avant l'analyse complète."""
     ready = [m for m, t in PRE.items() if time.time() - t >= MIN_AGE_MIN * 60 + 30]
@@ -413,12 +432,14 @@ def prescreen():
             if m not in PAIRS:
                 continue                               # appel échoué : on réessaie au prochain tour
             del PRE[m]
-            liq = max([(p.get("liquidity") or {}).get("usd", 0) for p in PAIRS[m][1]] or [0])
-            if liq >= MIN_LIQ_PRE:
-                if m not in SEEN and m not in WAIT and m not in CAND:
-                    WAIT[m] = 0
-            else:
-                STATS["flux : liquidité faible"] += 1
+            if not PAIRS[m][1]:
+                no("sans paire")
+                continue
+            why = cheap_reject(max(PAIRS[m][1], key=lambda x: (x.get("liquidity") or {}).get("usd", 0)))
+            if why:
+                no(why)
+            elif m not in SEEN and m not in WAIT and m not in CAND:
+                WAIT[m] = 0
     for m, t in list(PRE.items()):
         if time.time() - t > 3600:
             del PRE[m]
@@ -426,9 +447,11 @@ def prescreen():
 
 def step():
     prescreen()
-    for m in new_solana_mints():
-        if m not in SEEN and m not in WAIT and m not in CAND:
-            WAIT[m] = 0                                  # à analyser tout de suite
+    if time.time() - LAST["src"] >= 30:                  # sources interrogées toutes les 30 s
+        LAST["src"] = time.time()
+        for m in new_solana_mints():
+            if m not in SEEN and m not in WAIT and m not in CAND:
+                WAIT[m] = 0                              # à analyser tout de suite
     prefetch([m for m, c in CAND.items() if time.time() - c["t"] >= RECHECK_MIN * 60][:MAX_PAR_TOUR])
     for m, c in list(CAND.items()):                   # 2e passage (prioritaire) : les holders augmentent-ils ?
         if time.time() - c["t"] < RECHECK_MIN * 60:
@@ -438,7 +461,7 @@ def step():
         if t and "err" in t and c.get("n", 0) < 2:       # erreur réseau : on réessaie au prochain tour
             c["n"] = c.get("n", 0) + 1
             CAND[m] = c
-            time.sleep(1.5)
+            time.sleep(1)
             continue
         if t and ("young" in t or "err" in t):
             t = None
@@ -452,15 +475,10 @@ def step():
             STATS["appelés"] += 1
         else:
             STATS["écarté à la revérif"] += 1
-        time.sleep(1.5)
-    prefetch([m for m, at in WAIT.items() if time.time() >= at][:MAX_PAR_TOUR])
-    n = 0
-    for m, at in list(WAIT.items()):
-        if time.time() < at:                             # token trop récent : on attend son âge
-            continue
-        if n >= MAX_PAR_TOUR:                            # on revient régulièrement aux revérifications
-            break
-        n += 1
+        time.sleep(1)
+    ready = sorted([m for m, at in WAIT.items() if time.time() >= at], key=best_liq, reverse=True)[:MAX_PAR_TOUR]
+    prefetch(ready)                                      # les plus liquides d'abord ; puis retour aux revérifications
+    for m in ready:
         t = try_analyse(m)
         if t and "err" in t and RETRY.get(m, 0) < 3:
             RETRY[m] = RETRY.get(m, 0) + 1
@@ -475,16 +493,23 @@ def step():
                 STATS["1er passage OK"] += 1
             elif t and "score" in t:
                 STATS["score bas"] += 1
-        time.sleep(1.5)
+        time.sleep(1)
     track()
-    refresh()
+    if time.time() - LAST["ref"] >= 30:
+        LAST["ref"] = time.time()
+        refresh()
+
+
+def backlog():
+    now = time.time()
+    return any(now >= at for at in WAIT.values()) or any(now - c["t"] >= RECHECK_MIN * 60 for c in CAND.values())
 
 
 def scanner():
     load()
     while True:
         step()
-        time.sleep(30)
+        time.sleep(3 if backlog() else 15)
 
 
 @app.route("/api/debug")
