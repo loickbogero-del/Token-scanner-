@@ -1,5 +1,4 @@
 import os, json, time, threading, requests
-from datetime import datetime, timedelta, timezone
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, jsonify
@@ -8,24 +7,7 @@ try:
 except ImportError:
     websocket = None
 
-try:
-    from zoneinfo import ZoneInfo
-    TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Paris"))     # le winrate repart de zéro à 00h00 heure de Paris
-except Exception:
-    TZ = timezone(timedelta(hours=1))                             # secours : GMT+1
-
 # ---- Réglages (à ajuster) ----
-CHECKLIST = True      # règle de la vidéo « check a coin in 20 seconds » : un seul contrôle rouge = on sort
-CHK_TOP10 = 15        # contrôle 1 : top 10 holders sous 15 %
-CHK_DEV_COINS = 10    # contrôle 2 : tokens créés par le dev, « quelques-uns, pas des centaines » (vérifié seulement si connu)
-CHK_SNIPERS = 5       # contrôle 3 : snipers et bundlers proches de 0 % (vérifié seulement avec la clé Helius)
-CHK_BUNDLERS = 5
-CHK_INSIDERS = 15     # insiders sous 15 %
-CHK_DEV = 5           # le dev détient 5 % ou moins
-WIN_PCT = 70          # un call est "bon" si le token atteint au moins +70 % depuis l'appel
-TIERS = (70, 100, 200, 300, 500, 1000)   # paliers du classement (gain maximal atteint, en %)
-MAX_FOUND = 500       # nombre de calls gardés en mémoire
-REFRESH_OLD_MAX = 150   # calls de plus d'1 h rafraîchis (toutes les 20 s) pour suivre leur pic de la journée
 MIN_LIQ = 5000       # liquidité minimale en $
 TRENDING_ONLY = True  # True : seulement les tokens Solana du Trending (GeckoTerminal), analysés dès leur arrivée
 INSTANT_CALL = TRENDING_ONLY   # appel direct après l'analyse, sans revérification
@@ -35,7 +17,7 @@ IGNORE = {"So11111111111111111111111111111111111111112", "EPjFWdd5AufqSSqeM2qN1x
 MIN_AGE_MIN = 0 if TRENDING_ONLY else 2      # âge minimal du token en minutes
 USE_TOP10 = False     # True : rejette les tokens dont le top 10 est trop concentré (désactivé)
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
-LOWCAP_MC = 7000      # un token sous 7 000 $ de market cap est un "low cap"
+LOWCAP_MC = 7000     # un token sous 30 000 $ de market cap est un "low cap"
 MIN_LIQ_LOW = 1500    # liquidité minimale pour un low cap
 MIN_SCORE_LOW = 45    # score minimal pour un low cap
 MIN_TX_5M = 5         # activité minimale sur 5 minutes : transactions...
@@ -62,7 +44,7 @@ MAX_DEV = 10          # % max détenu par le créateur avant pénalité
 MAX_DEV_REJECT = 30   # rejet si le créateur détient plus de 30 %
 MAX_SNIPERS = 25      # % max détenu par les snipers (estimation Helius)
 MAX_NETWORK = 15      # rejet si un réseau de wallets liés compte 15 wallets ou plus (cf. Bubblemap)
-REFRESH_SEC = 1       # rafraîchissement des prix des tokens appelés
+REFRESH_SEC = 1     # rafraîchissement des prix des tokens appelés
 REFRESH_MAX = 60      # nombre de tokens appelés rafraîchis (les plus récents)
 MAX_BUNDLERS = 15     # % max détenu par les bundlers (estimation Helius)
 HELIUS = os.environ.get("HELIUS_API_KEY")      # optionnel : snipers, bundlers, wallets uniques
@@ -74,7 +56,7 @@ GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 
 app = Flask(__name__)
 STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont rejetés
-LAST = {"src": 0, "ref": 0, "old": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
+LAST = {"src": 0, "ref": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
 REJ = []   # derniers tokens écartés à la revérification (pour comprendre pourquoi)
 FEED = {"n": 0}   # messages reçus du flux Pump.fun
 SEEN_AT = {}   # token -> heure de sa dernière analyse
@@ -305,19 +287,6 @@ def analyse(mint):
         swappers, uniq = safe(helius_swappers, pair) or (set(), None)
         hel = safe(helius_early, pair, rug["creator"], rug["pcts"])
     smart = len(SMART & (rug["owners"] | swappers))
-    # --- checklist « 20 secondes » : None = non vérifiable (pas rouge), False = rouge ---
-    dev_n = CREATED.get(rug["creator"] or CREATOR.get(mint)) if not TRENDING_ONLY else None   # connu seulement avec le flux Pump.fun
-    checks = [("Top 10", t10, None if t10 is None else t10 < CHK_TOP10),
-              ("Dev (part)", dev, None if dev is None else dev <= CHK_DEV),
-              ("Insiders", ins, None if ins is None else ins <= CHK_INSIDERS),
-              ("Snipers", hel and hel["snipers"], None if not hel else hel["snipers"] <= CHK_SNIPERS),
-              ("Bundlers", hel and hel["bundlers"], None if not hel else hel["bundlers"] <= CHK_BUNDLERS),
-              ("Tokens du dev", dev_n, None if dev_n is None else dev_n <= CHK_DEV_COINS)]
-    if CHECKLIST:
-        bad = [c[0] for c in checks if c[2] is False]
-        if bad:
-            return no("checklist : " + bad[0])
-    checks_out = [{"n": n, "v": v, "ok": ok} for n, v, ok in checks]
 
     info = p.get("info") or {}
     soc = {s.get("type"): safe_url(s.get("url")) for s in (info.get("socials") or [])}
@@ -358,7 +327,7 @@ def analyse(mint):
         "mint": mint, "name": p["baseToken"].get("name"), "symbol": sym,
         "score": max(0, min(100, round(score))), "mcap": mc, "liq": liq, "vol": vol,
         "buys": buys, "sells": sells, "age": round(age) if age is not None else None,
-        "pre": pre, "lowcap": lowcap, "creator": rug["creator"], "checks": checks_out, "impact": round(200 * TRADE_USD / liq, 1) if liq else None,
+        "pre": pre, "lowcap": lowcap, "impact": round(200 * TRADE_USD / liq, 1) if liq else None,
         "tx5": n5, "vol5": v5, "pc5": pc.get("m5"), "pc6": pc.get("h6"), "net_max": rug["net_max"], "net_wallets": rug["net_wallets"], "dev": dev, "smart": smart, "uniq": uniq, "accel": round(accel, 2) if accel is not None else None,
         "snipers": hel and hel["snipers"], "bundlers": hel and hel["bundlers"], "creator_n": created_n or None,
         "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
@@ -429,11 +398,7 @@ def track():
 
 def refresh():
     """Met à jour le market cap actuel de chaque token appelé (30 tokens par requête)."""
-    now = time.time()
-    mints = [t["mint"] for t in FOUND if t.get("mc_call") and now - t.get("call", 0) < 3600][:REFRESH_MAX]
-    if now - LAST["old"] >= 20:                           # les calls plus anciens gardent leur pic à jour (winrate)
-        LAST["old"] = now
-        mints += [t["mint"] for t in FOUND if t.get("mc_call") and 3600 <= now - t.get("call", 0) < 86400][:REFRESH_OLD_MAX]
+    mints = [t["mint"] for t in FOUND if t.get("mc_call")][:REFRESH_MAX]
     for i in range(0, len(mints), 30):
         chunk = mints[i:i + 30]
         data = safe(get, f"{DEX}/tokens/v1/solana/{','.join(chunk)}")
@@ -551,12 +516,12 @@ def cheap_reject(p):
     created = p.get("pairCreatedAt")
     if created and (time.time() * 1000 - created) / 60000 > MAX_AGE_MIN:
         return "trop ancien"
+    return dead_reason(p, (time.time() * 1000 - created) / 60000 if created else None)
     h1 = (p.get("priceChange") or {}).get("h1")
     if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):
         return "pump/chute"
     if (p.get("volume") or {}).get("h1", 0) / mc > MAX_VOL_RATIO:
         return "faux volume"
-    return dead_reason(p, (time.time() * 1000 - created) / 60000 if created else None)
 
 
 def prescreen():
@@ -616,7 +581,7 @@ def step():
         if why is None:
             t.update(call=int(time.time()), mc_call=t["mcap"], h0=h0)
             FOUND.insert(0, t)
-            del FOUND[MAX_FOUND:]
+            del FOUND[200:]
             save()
             STATS["appelés"] += 1
         else:
@@ -643,7 +608,7 @@ def step():
                     if INSTANT_CALL:                 # appel direct, sans revérification
                         t.update(call=int(time.time()), mc_call=t["mcap"], h0=t["holders"])
                         FOUND.insert(0, t)
-                        del FOUND[MAX_FOUND:]
+                        del FOUND[200:]
                         save()
                         STATS["appelés"] += 1
                     else:
@@ -704,36 +669,6 @@ def learn():
     return jsonify(out)
 
 
-def peak_pct(t):
-    """Gain maximal atteint depuis l'appel, en % (100 = le token a fait x2)."""
-    mc, top = t.get("mc_call"), max(t.get("mc_max") or 0, t.get("mc_now") or 0)
-    return round((top / mc - 1) * 100) if mc and top else None
-
-
-def now_pct(t):
-    return round((t["mc_now"] / t["mc_call"] - 1) * 100) if t.get("mc_now") and t.get("mc_call") else None
-
-
-def day_stats(offset=0):
-    """Winrate et classement des calls d'une journée (00h00 à 24h00, heure de Paris). offset=1 : hier."""
-    d0 = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=offset)
-    a, b = d0.timestamp(), (d0 + timedelta(days=1)).timestamp()
-    rows = [(t, peak_pct(t)) for t in FOUND if a <= (t.get("call") or 0) < b and t.get("mc_call")]
-    rows = [(t, g) for t, g in rows if g is not None]
-    mature = [(t, g) for t, g in rows if time.time() - t["call"] >= 1800]      # calls de plus de 30 min
-    pct = lambda x, y: round(100 * x / y) if y else None
-    good, mgood = sum(g >= WIN_PCT for _, g in rows), sum(g >= WIN_PCT for _, g in mature)
-    return {"calls": len(rows), "good": good, "winrate": pct(good, len(rows)),
-            "mature": len(mature), "mature_good": mgood, "mature_winrate": pct(mgood, len(mature)),
-            "tiers": [{"gain": k, "n": sum(g >= k for _, g in rows)} for k in TIERS],
-            "top": [{"symbol": t.get("symbol"), "peak": g, "now": now_pct(t)} for t, g in sorted(rows, key=lambda x: -x[1])[:10]]}
-
-
-@app.route("/api/winrate")
-def winrate():
-    return jsonify({"today": day_stats(0), "yesterday": day_stats(1), "win_pct": WIN_PCT})
-
-
 @app.route("/api/stats")
 def stats():
     out = {"calls": len(FOUND)}
@@ -770,7 +705,6 @@ a.g{background:#30363d}
 .pnl{margin-left:auto;font-size:20px;font-weight:700;padding:0 4px 6px 8px}.up{color:#3fb950}.dn{color:#f85149}
 </style></head><body><h1>Tokens repérés</h1><div class="b"><button data-f="all">Tous</button><button data-f="pre">Pré-migration</button><button data-f="mig">Migrés</button><button data-f="nored">Masquer les 🔴</button></div>
 <div class="m">🟢 Solide · 🔵 Correct · 🟠 À surveiller · 🔴 Danger (3 signaux de risque ou plus, ou un signal grave)</div>
-<div id="wr" class="c m">Winrate : en attente...</div>
 <div id="st" class="c m">Résultats : en attente...</div><div id="l">Analyse en cours...</div>
 <script>
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -819,7 +753,6 @@ async function load(){
  <div class="m">MC $${f(t.mcap)} · Liq $${f(t.liq)} · Vol 1h $${f(t.vol)} · Âge ${t.age==null?"?":t.age+" min"}</div>
  <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${t.pre?"courbe":Math.round(t.lp)+"%"} · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
  <div class="m">Dev ${p(t.dev)} · Réseaux liés ${t.net_max==null?"?":t.net_max+" wallets"} · Smart wallets ${t.smart||0} · Snipers≈ ${p(t.snipers)} · Bundlers≈ ${p(t.bundlers)} · Wallets uniques ${t.uniq==null?"?":t.uniq+"%"} · Accél. ${t.accel==null?"?":"x"+t.accel.toFixed(1)}${t.creator_n?" · Créateur : "+t.creator_n+" tokens":""}</div>
- <div class="m">Checklist : ${(t.checks||[]).map(c=>(c.ok===true?"✅":c.ok===false?"❌":"❔")+" "+esc(c.n)+" "+(c.v==null?"non vérifié":(c.n=="Tokens du dev"?c.v:Number(c.v).toFixed(1)+"%"))).join(" · ")||"—"}</div>
  <div class="m">Activité 5 min : ${t.tx5==null?"?":t.tx5} tx · $${t.vol5==null?"?":f(t.vol5)} · Prix 5 min ${t.pc5==null?"?":t.pc5+"%"} · 6 h ${t.pc6==null?"?":t.pc6+"%"} · Impact d'un achat de 100 $ ≈ ${t.impact==null?"?":t.impact+"%"}</div>
  <div class="m">Appelé à MC $${t.mc_call?f(t.mc_call):"?"} · Pic ${x(t.mc_max,t.mc_call)} · 1h ${x(t.mc_1h,t.mc_call)} · 6h ${x(t.mc_6h,t.mc_call)}</div>
  <div class="m">${t.buys} achats / ${t.sells} ventes · ${esc(t.mint)}</div>
@@ -827,19 +760,12 @@ async function load(){
  <a href="${esc(t.axiom)}" target="_blank" rel="noopener">Axiom</a>
  ${link("https://app.bubblemaps.io/sol/token/"+t.mint,"Bubblemap")}
  ${link("https://rugcheck.xyz/tokens/"+t.mint,"RugCheck")}
- ${link(t.creator?"https://solscan.io/account/"+t.creator:null,"Dev (Solscan)")}${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`}).join("")||"Aucun token pour l'instant...";
+ ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`}).join("")||"Aucun token pour l'instant...";
  }finally{busy=false}
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl=="nored"){hideRed=!hideRed;e.target.textContent=hideRed?"Afficher les 🔴":"Masquer les 🔴";load();}else if(fl){flt=fl;load();}});
 async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.mode=="trending"?"Mode Trending (GeckoTerminal)":"flux Pump.fun "+(g.ws?g.flux+" reçus":"INACTIF")} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
-async function wr(){
- const d=await (await fetch("/api/winrate")).json(),t=d.today,y=d.yesterday;
- const w=(n,c)=>n==null?"—":n+" %";
- const tiers=t.tiers.map(x=>"≥ +"+x.gain+" % : <b>"+x.n+"</b>").join(" · ");
- const top=t.top.map((r,i)=>(i+1)+". "+esc(r.symbol)+" +"+r.peak+" %"+(r.now==null?"":" (maintenant "+(r.now>=0?"+":"")+r.now+" %)")).join("<br>");
- document.getElementById("wr").innerHTML=`<b>Winrate du jour : ${w(t.winrate)}</b> (${t.good} bons calls sur ${t.calls}) · bon call = pic ≥ +${d.win_pct} %<br>Calls de plus de 30 min : ${w(t.mature_winrate)} (${t.mature_good}/${t.mature})<br>Classement (gain maximal atteint) : ${tiers}<br>${top?"Meilleurs calls :<br>"+top+"<br>":""}Hier : ${w(y.winrate)} (${y.good}/${y.calls}) · remise à zéro à 00h00 (heure de Paris)`;
-}
-load();stats();wr();setInterval(load,1000);setInterval(stats,60000);setInterval(wr,3000);
+load();stats();setInterval(load,1000);setInterval(stats,60000);
 </script></body></html>"""
 
 
