@@ -65,7 +65,6 @@ MAX_NETWORK = 15      # rejet si un réseau de wallets liés compte 15 wallets o
 REFRESH_SEC = 1       # rafraîchissement des prix des tokens appelés
 REFRESH_MAX = 60      # nombre de tokens appelés rafraîchis (les plus récents)
 MAX_BUNDLERS = 15     # % max détenu par les bundlers (estimation Helius)
-HELIUS_MAX_PER_DAY = 120   # tokens vérifiés par jour via Helius (≈ 200 crédits chacun ; le plan gratuit donne 1 million de crédits par mois)
 HELIUS = os.environ.get("HELIUS_API_KEY")      # optionnel : snipers, bundlers, wallets uniques
 SMART = {w.strip() for w in os.environ.get("SMART_WALLETS", "").split(",") if w.strip()}   # wallets à suivre
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
@@ -253,29 +252,6 @@ def helius_early(pair, creator, pcts):
     return {"snipers": pct(snip), "bundlers": pct(bund)}
 
 
-HEL_CACHE, HEL_DAY = {}, {"d": "", "n": 0}
-
-
-def helius_info(pair, creator, pcts):
-    """Appels Helius avec cache de 30 min et plafond quotidien, pour ne pas épuiser les crédits."""
-    hit = HEL_CACHE.get(pair)
-    if hit and time.time() - hit[0] < 1800:
-        return hit[1]
-    today = datetime.now(TZ).strftime("%Y-%m-%d")
-    if HEL_DAY["d"] != today:
-        HEL_DAY.update(d=today, n=0)
-    if HEL_DAY["n"] >= HELIUS_MAX_PER_DAY:
-        STATS["helius : plafond du jour atteint"] += 1
-        return set(), None, None
-    HEL_DAY["n"] += 1
-    sw, uniq = safe(helius_swappers, pair) or (set(), None)
-    hel = safe(helius_early, pair, creator, pcts)
-    out = (sw, uniq, hel)
-    if uniq is not None or hel:
-        HEL_CACHE[pair] = (time.time(), out)
-    return out
-
-
 def analyse(mint):
     pairs = pairs_of(mint)
     if not pairs:
@@ -326,7 +302,8 @@ def analyse(mint):
         return no("réseau de wallets liés")
     pair, swappers, uniq, hel = p.get("pairAddress"), set(), None, None
     if HELIUS and pair:
-        swappers, uniq, hel = helius_info(pair, rug["creator"], rug["pcts"])
+        swappers, uniq = safe(helius_swappers, pair) or (set(), None)
+        hel = safe(helius_early, pair, rug["creator"], rug["pcts"])
     smart = len(SMART & (rug["owners"] | swappers))
     # --- checklist « 20 secondes » : None = non vérifiable (pas rouge), False = rouge ---
     dev_n = CREATED.get(rug["creator"] or CREATOR.get(mint)) if not TRENDING_ONLY else None   # connu seulement avec le flux Pump.fun
@@ -698,7 +675,7 @@ def scanner():
 def debug():
     return jsonify({"vus": len(SEEN), "en_attente": len(WAIT), "en_reverif": len(CAND),
                     "compteurs": dict(STATS), "derniere_erreur": LAST_ERR[0],
-                    "flux": FEED["n"], "mode": "trending" if TRENDING_ONLY else "complet", "helius": bool(HELIUS), "helius_jour": HEL_DAY["n"], "pre": len(PRE), "ws": websocket is not None, "rej": REJ})
+                    "flux": FEED["n"], "mode": "trending" if TRENDING_ONLY else "complet", "pre": len(PRE), "ws": websocket is not None, "rej": REJ})
 
 
 FEATS = {
@@ -854,7 +831,7 @@ async function load(){
  }finally{busy=false}
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl=="nored"){hideRed=!hideRed;e.target.textContent=hideRed?"Afficher les 🔴":"Masquer les 🔴";load();}else if(fl){flt=fl;load();}});
-async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.mode=="trending"?"Mode Trending (GeckoTerminal)":"flux Pump.fun "+(g.ws?g.flux+" reçus":"INACTIF")} · Helius ${g.helius?"actif ("+g.helius_jour+" tokens vérifiés aujourd'hui)":"inactif (clé manquante)"} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
+async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.mode=="trending"?"Mode Trending (GeckoTerminal)":"flux Pump.fun "+(g.ws?g.flux+" reçus":"INACTIF")} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
 async function wr(){
  const d=await (await fetch("/api/winrate")).json(),t=d.today,y=d.yesterday;
  const w=(n,c)=>n==null?"—":n+" %";
@@ -876,4 +853,3 @@ if __name__ == "__main__":
     if not TRENDING_ONLY:
         threading.Thread(target=pump_feed, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
-
