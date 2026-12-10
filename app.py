@@ -1,4 +1,5 @@
 import os, json, time, threading, requests
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, jsonify
@@ -7,8 +8,27 @@ try:
 except ImportError:
     websocket = None
 
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Paris"))     # le winrate repart de zéro à 00h00 heure de Paris
+except Exception:
+    TZ = timezone(timedelta(hours=1))                             # secours : GMT+1
+
 # ---- Réglages (à ajuster) ----
+CHECKLIST = True      # règle de la vidéo « check a coin in 20 seconds » : un seul contrôle rouge = on sort
+CHK_TOP10 = 15        # contrôle 1 : top 10 holders sous 15 %
+CHK_DEV_COINS = 10    # contrôle 2 : tokens créés par le dev, « quelques-uns, pas des centaines » (vérifié seulement si connu)
+CHK_SNIPERS = 5       # contrôle 3 : snipers et bundlers proches de 0 % (vérifié seulement avec la clé Helius)
+CHK_BUNDLERS = 5
+CHK_INSIDERS = 15     # insiders sous 15 %
+CHK_DEV = 5           # le dev détient 5 % ou moins
+WIN_PCT = 70          # un call est "bon" si le token atteint au moins +70 % depuis l'appel
+TIERS = (70, 100, 200, 300, 500, 1000)   # paliers du classement (gain maximal atteint, en %)
+MAX_FOUND = 500       # nombre de calls gardés en mémoire
+REFRESH_OLD_MAX = 150   # calls de plus d'1 h rafraîchis (toutes les 20 s) pour suivre leur pic de la journée
 MIN_LIQ = 5000       # liquidité minimale en $
+PUMP_ONLY = True      # seulement les tokens Pump.fun (adresse finissant par "pump") : ceux que liste Axiom dans Pulse
+PUMP_FEED = True      # + flux en direct des nouveaux tokens et migrations Pump.fun (PumpPortal, gratuit)
 TRENDING_ONLY = True  # True : seulement les tokens Solana du Trending (GeckoTerminal), analysés dès leur arrivée
 INSTANT_CALL = TRENDING_ONLY   # appel direct après l'analyse, sans revérification
 REANALYSE_MIN = 10    # un token rejeté qui reste en Trending est réanalysé toutes les 10 minutes
@@ -17,7 +37,7 @@ IGNORE = {"So11111111111111111111111111111111111111112", "EPjFWdd5AufqSSqeM2qN1x
 MIN_AGE_MIN = 0 if TRENDING_ONLY else 2      # âge minimal du token en minutes
 USE_TOP10 = False     # True : rejette les tokens dont le top 10 est trop concentré (désactivé)
 MAX_TOP10 = 25       # % max détenu par les 10 plus gros holders (hors pools)
-LOWCAP_MC = 7000     # un token sous 30 000 $ de market cap est un "low cap"
+LOWCAP_MC = 7000      # un token sous 7 000 $ de market cap est un "low cap"
 MIN_LIQ_LOW = 1500    # liquidité minimale pour un low cap
 MIN_SCORE_LOW = 45    # score minimal pour un low cap
 MIN_TX_5M = 5         # activité minimale sur 5 minutes : transactions...
@@ -31,7 +51,7 @@ TRADE_USD = 100       # taille d'achat de référence pour mesurer l'impact sur 
 MAX_IMPACT = 15       # rejet si un achat de 100 $ déplace le prix de plus de 15 % (liquidité trop fine)
 ALLOW_RED = True      # True : les 🔴 sont appelés aussi (ils restent affichés en rouge)
 MAX_AGE_MIN = 90      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
-MIN_SCORE = 40      # score minimal pour afficher un token
+MIN_SCORE = 40       # score minimal pour afficher un token
 MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
 MAX_H1_UP = 300      # rejet si le prix a pris plus de +300 % en 1h (déjà parti)
 MAX_H1_DOWN = -50    # rejet si le prix a perdu plus de 50 % en 1h (chute)
@@ -44,9 +64,10 @@ MAX_DEV = 10          # % max détenu par le créateur avant pénalité
 MAX_DEV_REJECT = 30   # rejet si le créateur détient plus de 30 %
 MAX_SNIPERS = 25      # % max détenu par les snipers (estimation Helius)
 MAX_NETWORK = 15      # rejet si un réseau de wallets liés compte 15 wallets ou plus (cf. Bubblemap)
-REFRESH_SEC = 1     # rafraîchissement des prix des tokens appelés
+REFRESH_SEC = 3       # rafraîchissement des prix des tokens appelés
 REFRESH_MAX = 60      # nombre de tokens appelés rafraîchis (les plus récents)
-MAX_BUNDLERS = 30    # % max détenu par les bundlers (estimation Helius)
+MAX_BUNDLERS = 30     # % max détenu par les bundlers (estimation Helius)
+HELIUS_MAX_PER_DAY = 120   # tokens vérifiés par jour via Helius (≈ 200 crédits chacun ; le plan gratuit donne 1 million de crédits par mois)
 HELIUS = os.environ.get("HELIUS_API_KEY")      # optionnel : snipers, bundlers, wallets uniques
 SMART = {w.strip() for w in os.environ.get("SMART_WALLETS", "").split(",") if w.strip()}   # wallets à suivre
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
@@ -56,11 +77,12 @@ GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 
 app = Flask(__name__)
 STATS, LAST_ERR = Counter(), [""]   # diagnostic : pourquoi les tokens sont rejetés
-LAST = {"src": 0, "ref": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
+LAST = {"src": 0, "ref": 0, "old": 0, "sweep": 0}   # dernière interrogation des sources / dernier rafraîchissement des prix
 REJ = []   # derniers tokens écartés à la revérification (pour comprendre pourquoi)
 FEED = {"n": 0}   # messages reçus du flux Pump.fun
 SEEN_AT = {}   # token -> heure de sa dernière analyse
 RETRY = {}   # nombre de nouvelles tentatives par token
+FEEDSET = {}   # tokens du flux Pump.fun -> heure d'arrivée (gardés 40 min)
 CREATOR, CREATED, PRE = {}, Counter(), {}   # flux Pump.fun : créateur de chaque token, tokens par créateur, tokens à pré-filtrer
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
 
@@ -70,32 +92,51 @@ def no(reason):
     return None
 
 
-def get(url, tries=3):
-    """Appel API avec nouvelles tentatives ; en cas de 429 (trop de requêtes) on attend que la limite retombe."""
+SESSION = requests.Session()     # connexions réutilisées : bien moins de CPU qu'une nouvelle connexion à chaque appel
+SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=20))
+COOL = {}                       # site -> heure de fin de pause
+
+
+class Pause(Exception):
+    """Le site vient d'échouer plusieurs fois : on le laisse respirer au lieu de le marteler."""
+
+
+class Miss(Exception):
+    """Réponse 400/404 (token inconnu) : ce n'est pas une panne du site."""
+
+
+def get(url, tries=2):
+    """Appel API. Après des échecs (timeout, 429, erreur serveur), le site est mis en pause 20 s."""
+    host = url.split("/")[2]
+    if COOL.get(host, 0) > time.time():
+        raise Pause(f"{host} en pause")
     err = "?"
     for i in range(tries):
         delay = 2 * (i + 1)
         try:
-            r = requests.get(url, timeout=10, headers={"accept": "application/json"})
+            r = SESSION.get(url, timeout=10, headers={"accept": "application/json"})
             if r.status_code == 200:
                 return r.json()
             err = f"HTTP {r.status_code}"
-            if r.status_code in (400, 404):      # inutile de réessayer tout de suite
-                break
+            if r.status_code in (400, 404):      # token inconnu : ce n'est pas une panne du site
+                raise Miss(f"{host} {err}")
             if r.status_code == 429:
                 try:
                     delay = min(float(r.headers.get("Retry-After") or 0), 45) or 20 * (i + 1)
                 except ValueError:
                     delay = 20 * (i + 1)
+        except Miss:
+            raise
         except Exception as e:
             err = str(e)
         if i < tries - 1:
             time.sleep(delay)
-    raise Exception(f"{url.split('/')[2]} {err}")
+    COOL[host] = time.time() + 20
+    raise Exception(f"{host} {err}")
 
 
 PAIRS = {}            # token -> (heure, paires DexScreener) : 1 appel pour 30 tokens au lieu de 1 par token
-PAIRS_TTL = 120
+PAIRS_TTL = 180
 
 
 def prefetch(mints):
@@ -124,6 +165,8 @@ def pairs_of(mint):
     if not (PAIRS.get(mint) and time.time() - PAIRS[mint][0] < PAIRS_TTL):
         prefetch([mint])
     if mint not in PAIRS:
+        if COOL.get("api.dexscreener.com", 0) > time.time():
+            raise Pause("api.dexscreener.com en pause")
         raise Exception("dexscreener: paires indisponibles")
     return PAIRS[mint][1]
 
@@ -148,7 +191,7 @@ def new_solana_mints():
         try:
             for x in get(f"{GECKO}/{kind}").get("data", []):
                 tid = (((x.get("relationships") or {}).get("base_token") or {}).get("data") or {}).get("id", "")
-                if tid.startswith("solana_") and tid[len("solana_"):] not in IGNORE:
+                if tid.startswith("solana_") and tid[len("solana_"):] not in IGNORE and (not PUMP_ONLY or tid.endswith("pump")):
                     out.append(tid[len("solana_"):])
         except Exception as e:
             print("gecko error:", e)
@@ -234,6 +277,29 @@ def helius_early(pair, creator, pcts):
     return {"snipers": pct(snip), "bundlers": pct(bund)}
 
 
+HEL_CACHE, HEL_DAY = {}, {"d": "", "n": 0}
+
+
+def helius_info(pair, creator, pcts):
+    """Appels Helius avec cache de 30 min et plafond quotidien, pour ne pas épuiser les crédits."""
+    hit = HEL_CACHE.get(pair)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    if HEL_DAY["d"] != today:
+        HEL_DAY.update(d=today, n=0)
+    if HEL_DAY["n"] >= HELIUS_MAX_PER_DAY:
+        STATS["helius : plafond du jour atteint"] += 1
+        return set(), None, None
+    HEL_DAY["n"] += 1
+    sw, uniq = safe(helius_swappers, pair) or (set(), None)
+    hel = safe(helius_early, pair, creator, pcts)
+    out = (sw, uniq, hel)
+    if uniq is not None or hel:
+        HEL_CACHE[pair] = (time.time(), out)
+    return out
+
+
 def analyse(mint):
     pairs = pairs_of(mint)
     if not pairs:
@@ -284,9 +350,21 @@ def analyse(mint):
         return no("réseau de wallets liés")
     pair, swappers, uniq, hel = p.get("pairAddress"), set(), None, None
     if HELIUS and pair:
-        swappers, uniq = safe(helius_swappers, pair) or (set(), None)
-        hel = safe(helius_early, pair, rug["creator"], rug["pcts"])
+        swappers, uniq, hel = helius_info(pair, rug["creator"], rug["pcts"])
     smart = len(SMART & (rug["owners"] | swappers))
+    # --- checklist « 20 secondes » : None = non vérifiable (pas rouge), False = rouge ---
+    dev_n = CREATED.get(rug["creator"] or CREATOR.get(mint)) if (PUMP_FEED or not TRENDING_ONLY) else None   # connu seulement avec le flux Pump.fun (tokens vus pendant que le bot tourne)
+    checks = [("Top 10", t10, None if t10 is None else t10 < CHK_TOP10),
+              ("Dev (part)", dev, None if dev is None else dev <= CHK_DEV),
+              ("Insiders", ins, None if ins is None else ins <= CHK_INSIDERS),
+              ("Snipers", hel and hel["snipers"], None if not hel else hel["snipers"] <= CHK_SNIPERS),
+              ("Bundlers", hel and hel["bundlers"], None if not hel else hel["bundlers"] <= CHK_BUNDLERS),
+              ("Tokens du dev", dev_n, None if dev_n is None else dev_n <= CHK_DEV_COINS)]
+    if CHECKLIST:
+        bad = [c[0] for c in checks if c[2] is False]
+        if bad:
+            return no("checklist : " + bad[0])
+    checks_out = [{"n": n, "v": v, "ok": ok} for n, v, ok in checks]
 
     info = p.get("info") or {}
     soc = {s.get("type"): safe_url(s.get("url")) for s in (info.get("socials") or [])}
@@ -327,7 +405,7 @@ def analyse(mint):
         "mint": mint, "name": p["baseToken"].get("name"), "symbol": sym,
         "score": max(0, min(100, round(score))), "mcap": mc, "liq": liq, "vol": vol,
         "buys": buys, "sells": sells, "age": round(age) if age is not None else None,
-        "pre": pre, "lowcap": lowcap, "impact": round(200 * TRADE_USD / liq, 1) if liq else None,
+        "pre": pre, "lowcap": lowcap, "creator": rug["creator"], "checks": checks_out, "impact": round(200 * TRADE_USD / liq, 1) if liq else None,
         "tx5": n5, "vol5": v5, "pc5": pc.get("m5"), "pc6": pc.get("h6"), "net_max": rug["net_max"], "net_wallets": rug["net_wallets"], "dev": dev, "smart": smart, "uniq": uniq, "accel": round(accel, 2) if accel is not None else None,
         "snipers": hel and hel["snipers"], "bundlers": hel and hel["bundlers"], "creator_n": created_n or None,
         "holders": h, "h1": h1, "top10": t10, "insiders": ins, "lp": rug["lp"], "copies": n,
@@ -358,6 +436,8 @@ def load():
 def safe(fn, *a):
     try:
         return fn(*a)
+    except Pause:
+        return None
     except Exception as e:
         print(fn.__name__, "error:", e)
         STATS["erreur API"] += 1
@@ -367,6 +447,8 @@ def safe(fn, *a):
 def try_analyse(m):
     try:
         return analyse(m)
+    except Pause:
+        return {"pause": True}
     except Exception as e:
         print("analyse error:", e)
         STATS["erreur API"] += 1
@@ -398,7 +480,11 @@ def track():
 
 def refresh():
     """Met à jour le market cap actuel de chaque token appelé (30 tokens par requête)."""
-    mints = [t["mint"] for t in FOUND if t.get("mc_call")][:REFRESH_MAX]
+    now = time.time()
+    mints = [t["mint"] for t in FOUND if t.get("mc_call") and now - t.get("call", 0) < 3600][:REFRESH_MAX]
+    if now - LAST["old"] >= 20:                           # les calls plus anciens gardent leur pic à jour (winrate)
+        LAST["old"] = now
+        mints += [t["mint"] for t in FOUND if t.get("mc_call") and 3600 <= now - t.get("call", 0) < 86400][:REFRESH_OLD_MAX]
     for i in range(0, len(mints), 30):
         chunk = mints[i:i + 30]
         data = safe(get, f"{DEX}/tokens/v1/solana/{','.join(chunk)}")
@@ -431,9 +517,11 @@ def on_feed_message(msg):
     except Exception:
         return
     m = d.get("mint")
-    if not m:
+    if not m or (PUMP_ONLY and not m.endswith("pump")):
         return
     FEED["n"] += 1
+    if len(FEEDSET) < 5000:
+        FEEDSET.setdefault(m, time.time())
     c = d.get("traderPublicKey")
     if d.get("txType") == "create" and c:
         CREATOR[m] = c
@@ -516,31 +604,46 @@ def cheap_reject(p):
     created = p.get("pairCreatedAt")
     if created and (time.time() * 1000 - created) / 60000 > MAX_AGE_MIN:
         return "trop ancien"
-    return dead_reason(p, (time.time() * 1000 - created) / 60000 if created else None)
     h1 = (p.get("priceChange") or {}).get("h1")
     if h1 is not None and (h1 > MAX_H1_UP or h1 < MAX_H1_DOWN):
         return "pump/chute"
     if (p.get("volume") or {}).get("h1", 0) / mc > MAX_VOL_RATIO:
         return "faux volume"
+    return dead_reason(p, (time.time() * 1000 - created) / 60000 if created else None)
+
+
+def feed_sweep():
+    """Toutes les 5 min, les tokens récents du flux repassent au pré-filtre : un token Pump.fun peut décoller plus tard."""
+    if time.time() - LAST["sweep"] < 300:
+        return
+    LAST["sweep"] = time.time()
+    called = {t["mint"] for t in FOUND}
+    for m, t0 in list(FEEDSET.items()):
+        if time.time() - t0 > 2400:
+            del FEEDSET[m]
+        elif m not in called and m not in WAIT and m not in CAND:
+            PRE.setdefault(m, time.time() - 600)
 
 
 def prescreen():
     """Filtre rapide (30 tokens par requête DexScreener) avant l'analyse complète."""
-    ready = [m for m, t in PRE.items() if time.time() - t >= MIN_AGE_MIN * 60 + 30]
+    ready = [m for m, t in PRE.items() if time.time() - t >= MIN_AGE_MIN * 60 + 60]
     for i in range(0, min(len(ready), 300), 30):
         chunk = ready[i:i + 30]
         prefetch(chunk)
         for m in chunk:
             if m not in PAIRS:
                 continue                               # appel échoué : on réessaie au prochain tour
-            del PRE[m]
-            if not PAIRS[m][1]:
-                no("sans paire")
+            if not PAIRS[m][1]:                        # pas encore indexé par DexScreener : on réessaie jusqu'à 10 min
+                if time.time() - PRE[m] > 600:
+                    del PRE[m]
+                    no("sans paire")
                 continue
+            del PRE[m]
             why = cheap_reject(max(PAIRS[m][1], key=lambda x: (x.get("liquidity") or {}).get("usd", 0)))
             if why:
                 no(why)
-            elif m not in SEEN and m not in WAIT and m not in CAND:
+            elif (m not in SEEN or time.time() - SEEN_AT.get(m, 0) >= 240) and m not in WAIT and m not in CAND:
                 WAIT[m] = 0
     for m, t in list(PRE.items()):
         if time.time() - t > 3600:
@@ -548,12 +651,13 @@ def prescreen():
 
 
 def step():
+    feed_sweep()
     prescreen()
     if time.time() - LAST["src"] >= 20:                  # sources interrogées toutes les 20 s
         LAST["src"] = time.time()
         called = {t["mint"] for t in FOUND}
         for m in new_solana_mints():
-            if m in WAIT or m in CAND or m in called:
+            if m in WAIT or m in CAND or m in called or (PUMP_ONLY and not m.endswith("pump")):
                 continue
             if m in SEEN and (not TRENDING_ONLY or time.time() - SEEN_AT.get(m, 0) < REANALYSE_MIN * 60):
                 continue
@@ -569,7 +673,7 @@ def step():
             CAND[m] = c
             time.sleep(1)
             continue
-        if t and ("young" in t or "err" in t):
+        if t and ("young" in t or "err" in t or "pause" in t):
             t = None
         h0, h1 = c["h0"], (t or {}).get("holders")
         mins = (time.time() - c["t"]) / 60
@@ -581,7 +685,7 @@ def step():
         if why is None:
             t.update(call=int(time.time()), mc_call=t["mcap"], h0=h0)
             FOUND.insert(0, t)
-            del FOUND[200:]
+            del FOUND[MAX_FOUND:]
             save()
             STATS["appelés"] += 1
         else:
@@ -591,10 +695,12 @@ def step():
         time.sleep(1)
     ready = sorted([m for m, at in WAIT.items() if time.time() >= at], key=best_liq, reverse=True)[:MAX_PAR_TOUR]
     prefetch(ready)                                      # les plus liquides d'abord ; puis retour aux revérifications
-    with ThreadPoolExecutor(max_workers=6) as ex:        # 6 analyses en même temps (RugCheck est lent)
+    with ThreadPoolExecutor(max_workers=4) as ex:        # 4 analyses en même temps (RugCheck est lent)
         results = list(ex.map(try_analyse, ready))
     for m, t in zip(ready, results):
-        if t and "err" in t and RETRY.get(m, 0) < 3:
+        if t and "pause" in t:
+            WAIT[m] = time.time() + 20                   # site en pause : on réessaie plus tard, sans compter d'échec
+        elif t and "err" in t and RETRY.get(m, 0) < 3:
             RETRY[m] = RETRY.get(m, 0) + 1
             WAIT[m] = time.time() + 60                   # erreur réseau ou limite : on réessaie dans 1 min
         elif t and "young" in t:
@@ -608,7 +714,7 @@ def step():
                     if INSTANT_CALL:                 # appel direct, sans revérification
                         t.update(call=int(time.time()), mc_call=t["mcap"], h0=t["holders"])
                         FOUND.insert(0, t)
-                        del FOUND[200:]
+                        del FOUND[MAX_FOUND:]
                         save()
                         STATS["appelés"] += 1
                     else:
@@ -632,7 +738,12 @@ def backlog():
 def scanner():
     load()
     while True:
-        step()
+        try:
+            step()
+        except Exception as e:                           # une erreur imprévue ne doit pas tuer le bot
+            print("step error:", e)
+            STATS["erreur interne"] += 1
+            LAST_ERR[0] = f"step: {e}"
         time.sleep(2)
 
 
@@ -640,7 +751,7 @@ def scanner():
 def debug():
     return jsonify({"vus": len(SEEN), "en_attente": len(WAIT), "en_reverif": len(CAND),
                     "compteurs": dict(STATS), "derniere_erreur": LAST_ERR[0],
-                    "flux": FEED["n"], "mode": "trending" if TRENDING_ONLY else "complet", "pre": len(PRE), "ws": websocket is not None, "rej": REJ})
+                    "flux": FEED["n"], "mode": "pump" if PUMP_ONLY else ("trending" if TRENDING_ONLY else "complet"), "helius": bool(HELIUS), "helius_jour": HEL_DAY["n"], "pre": len(PRE), "ws": websocket is not None, "rej": REJ})
 
 
 FEATS = {
@@ -669,6 +780,36 @@ def learn():
     return jsonify(out)
 
 
+def peak_pct(t):
+    """Gain maximal atteint depuis l'appel, en % (100 = le token a fait x2)."""
+    mc, top = t.get("mc_call"), max(t.get("mc_max") or 0, t.get("mc_now") or 0)
+    return round((top / mc - 1) * 100) if mc and top else None
+
+
+def now_pct(t):
+    return round((t["mc_now"] / t["mc_call"] - 1) * 100) if t.get("mc_now") and t.get("mc_call") else None
+
+
+def day_stats(offset=0):
+    """Winrate et classement des calls d'une journée (00h00 à 24h00, heure de Paris). offset=1 : hier."""
+    d0 = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=offset)
+    a, b = d0.timestamp(), (d0 + timedelta(days=1)).timestamp()
+    rows = [(t, peak_pct(t)) for t in FOUND if a <= (t.get("call") or 0) < b and t.get("mc_call")]
+    rows = [(t, g) for t, g in rows if g is not None]
+    mature = [(t, g) for t, g in rows if time.time() - t["call"] >= 1800]      # calls de plus de 30 min
+    pct = lambda x, y: round(100 * x / y) if y else None
+    good, mgood = sum(g >= WIN_PCT for _, g in rows), sum(g >= WIN_PCT for _, g in mature)
+    return {"calls": len(rows), "good": good, "winrate": pct(good, len(rows)),
+            "mature": len(mature), "mature_good": mgood, "mature_winrate": pct(mgood, len(mature)),
+            "tiers": [{"gain": k, "n": sum(g >= k for _, g in rows)} for k in TIERS],
+            "top": [{"symbol": t.get("symbol"), "peak": g, "now": now_pct(t)} for t, g in sorted(rows, key=lambda x: -x[1])[:10]]}
+
+
+@app.route("/api/winrate")
+def winrate():
+    return jsonify({"today": day_stats(0), "yesterday": day_stats(1), "win_pct": WIN_PCT})
+
+
 @app.route("/api/stats")
 def stats():
     out = {"calls": len(FOUND)}
@@ -681,9 +822,14 @@ def stats():
     return jsonify(out)
 
 
+TOK = {"t": 0, "body": "[]"}
+
+
 @app.route("/api/tokens")
 def tokens():
-    return jsonify(FOUND)
+    if time.time() - TOK["t"] >= 1:                      # un seul calcul par seconde, même avec plusieurs visiteurs
+        TOK.update(t=time.time(), body=json.dumps(FOUND[:100]))
+    return app.response_class(TOK["body"], mimetype="application/json")
 
 
 PAGE = r"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
@@ -705,6 +851,7 @@ a.g{background:#30363d}
 .pnl{margin-left:auto;font-size:20px;font-weight:700;padding:0 4px 6px 8px}.up{color:#3fb950}.dn{color:#f85149}
 </style></head><body><h1>Tokens repérés</h1><div class="b"><button data-f="all">Tous</button><button data-f="pre">Pré-migration</button><button data-f="mig">Migrés</button><button data-f="nored">Masquer les 🔴</button></div>
 <div class="m">🟢 Solide · 🔵 Correct · 🟠 À surveiller · 🔴 Danger (3 signaux de risque ou plus, ou un signal grave)</div>
+<div id="wr" class="c m">Winrate : en attente...</div>
 <div id="st" class="c m">Résultats : en attente...</div><div id="l">Analyse en cours...</div>
 <script>
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -753,6 +900,7 @@ async function load(){
  <div class="m">MC $${f(t.mcap)} · Liq $${f(t.liq)} · Vol 1h $${f(t.vol)} · Âge ${t.age==null?"?":t.age+" min"}</div>
  <div class="m">Top10 ${p(t.top10)} · Insiders ${p(t.insiders)} · Holders ${t.holders==null?"?":t.holders}${t.h0&&t.holders?" ("+(t.holders>=t.h0?"+":"")+Math.round((t.holders/t.h0-1)*100)+"%)":""} · LP ${t.pre?"courbe":Math.round(t.lp)+"%"} · Copies ${t.copies} · Prix 1h ${t.h1==null?"?":t.h1+"%"}</div>
  <div class="m">Dev ${p(t.dev)} · Réseaux liés ${t.net_max==null?"?":t.net_max+" wallets"} · Smart wallets ${t.smart||0} · Snipers≈ ${p(t.snipers)} · Bundlers≈ ${p(t.bundlers)} · Wallets uniques ${t.uniq==null?"?":t.uniq+"%"} · Accél. ${t.accel==null?"?":"x"+t.accel.toFixed(1)}${t.creator_n?" · Créateur : "+t.creator_n+" tokens":""}</div>
+ <div class="m">Checklist : ${(t.checks||[]).map(c=>(c.ok===true?"✅":c.ok===false?"❌":"❔")+" "+esc(c.n)+" "+(c.v==null?"non vérifié":(c.n=="Tokens du dev"?c.v:Number(c.v).toFixed(1)+"%"))).join(" · ")||"—"}</div>
  <div class="m">Activité 5 min : ${t.tx5==null?"?":t.tx5} tx · $${t.vol5==null?"?":f(t.vol5)} · Prix 5 min ${t.pc5==null?"?":t.pc5+"%"} · 6 h ${t.pc6==null?"?":t.pc6+"%"} · Impact d'un achat de 100 $ ≈ ${t.impact==null?"?":t.impact+"%"}</div>
  <div class="m">Appelé à MC $${t.mc_call?f(t.mc_call):"?"} · Pic ${x(t.mc_max,t.mc_call)} · 1h ${x(t.mc_1h,t.mc_call)} · 6h ${x(t.mc_6h,t.mc_call)}</div>
  <div class="m">${t.buys} achats / ${t.sells} ventes · ${esc(t.mint)}</div>
@@ -760,12 +908,19 @@ async function load(){
  <a href="${esc(t.axiom)}" target="_blank" rel="noopener">Axiom</a>
  ${link("https://app.bubblemaps.io/sol/token/"+t.mint,"Bubblemap")}
  ${link("https://rugcheck.xyz/tokens/"+t.mint,"RugCheck")}
- ${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`}).join("")||"Aucun token pour l'instant...";
+ ${link(t.creator?"https://solscan.io/account/"+t.creator:null,"Dev (Solscan)")}${link(t.twitter,"X")}${link(t.telegram,"Telegram")}${link(t.web,"Site")}${pnl(t)}</div></div>`}).join("")||"Aucun token pour l'instant...";
  }finally{busy=false}
 }
 document.addEventListener("click",e=>{const m=e.target.dataset&&e.target.dataset.m;if(m)navigator.clipboard.writeText(m);const fl=e.target.dataset&&e.target.dataset.f;if(fl=="nored"){hideRed=!hideRed;e.target.textContent=hideRed?"Afficher les 🔴":"Masquer les 🔴";load();}else if(fl){flt=fl;load();}});
-async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.mode=="trending"?"Mode Trending (GeckoTerminal)":"flux Pump.fun "+(g.ws?g.flux+" reçus":"INACTIF")} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
-load();stats();setInterval(load,1000);setInterval(stats,60000);
+async function stats(){const d=await (await fetch("/api/stats")).json();const g=await (await fetch("/api/debug")).json();const ln=await (await fetch("/api/learn")).json();const lr=ln.filter(r=>r.avec>=5&&r.sans>=5).map(r=>esc(r.critere)+" : x"+r.med_avec+" contre x"+r.med_sans).join(" · ")||"pas assez de données (5 tokens avec et 5 sans chaque critère)";const l=(k,n)=>d[k].n?`${n} : ${d[k].n} tokens · ${d[k].up}% en hausse · ${d[k].x2}% ≥ x2 · médiane x${d[k].median}`:`${n} : pas encore de données`;document.getElementById("st").innerHTML=`${d.calls} calls<br>${l("mc_1h","1h")}<br>${l("mc_6h","6h")}<br><small>Ce qui marche (1h) : ${lr}</small><br><small>Diagnostic : ${g.mode=="pump"?"Pump.fun seulement (Trending + flux "+(g.ws?g.flux+" reçus":"INACTIF")+")":g.mode=="trending"?"Mode Trending (GeckoTerminal)":"flux Pump.fun "+(g.ws?g.flux+" reçus":"INACTIF")} · Helius ${g.helius?"actif ("+g.helius_jour+" tokens vérifiés aujourd'hui)":"inactif (clé manquante)"} · ${g.vus} vus · ${g.en_attente} en attente · ${g.en_reverif} en revérif · ${Object.entries(g.compteurs).map(([k,v])=>esc(k)+" "+v).join(" · ")}${g.derniere_erreur?" · dernière erreur : "+esc(g.derniere_erreur):""}${g.rej&&g.rej.length?" · derniers écartés : "+esc(g.rej.join(" ; ")):""}</small>`;}
+async function wr(){
+ const d=await (await fetch("/api/winrate")).json(),t=d.today,y=d.yesterday;
+ const w=(n,c)=>n==null?"—":n+" %";
+ const tiers=t.tiers.map(x=>"≥ +"+x.gain+" % : <b>"+x.n+"</b>").join(" · ");
+ const top=t.top.map((r,i)=>(i+1)+". "+esc(r.symbol)+" +"+r.peak+" %"+(r.now==null?"":" (maintenant "+(r.now>=0?"+":"")+r.now+" %)")).join("<br>");
+ document.getElementById("wr").innerHTML=`<b>Winrate du jour : ${w(t.winrate)}</b> (${t.good} bons calls sur ${t.calls}) · bon call = pic ≥ +${d.win_pct} %<br>Calls de plus de 30 min : ${w(t.mature_winrate)} (${t.mature_good}/${t.mature})<br>Classement (gain maximal atteint) : ${tiers}<br>${top?"Meilleurs calls :<br>"+top+"<br>":""}Hier : ${w(y.winrate)} (${y.good}/${y.calls}) · remise à zéro à 00h00 (heure de Paris)`;
+}
+load();stats();wr();setInterval(load,1000);setInterval(stats,60000);setInterval(wr,3000);
 </script></body></html>"""
 
 
@@ -776,6 +931,6 @@ def home():
 
 if __name__ == "__main__":
     threading.Thread(target=scanner, daemon=True).start()
-    if not TRENDING_ONLY:
+    if PUMP_FEED or not TRENDING_ONLY:
         threading.Thread(target=pump_feed, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
