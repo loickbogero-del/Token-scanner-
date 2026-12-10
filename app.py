@@ -1,5 +1,4 @@
-
-import os, json, time, threading, requests
+import os, json, time, threading, requests, html
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, jsonify
@@ -30,7 +29,7 @@ MAX_DROP_H6 = -60     # rejet si le prix a perdu plus de 60 % en 6 h
 MAX_DROP_H24 = -75    # rejet si le prix a perdu plus de 75 % en 24 h
 TRADE_USD = 100       # taille d'achat de référence pour mesurer l'impact sur le prix
 MAX_IMPACT = 15       # rejet si un achat de 100 $ déplace le prix de plus de 15 % (liquidité trop fine)
-ALLOW_RED = True      # True : les 🔴 sont appelés aussi (ils restent affichés en rouge)
+ALLOW_RED = False     # Les tokens 🔴 sont exclus des appels
 MAX_AGE_MIN = 90      # âge maximal d'un token appelé, en minutes (mettre 99999 pour désactiver)
 MIN_SCORE = 55       # score minimal pour afficher un token
 MIN_LIQ_PRE = 2000    # liquidité minimale pour un token pas encore migré (courbe Pump.fun)
@@ -64,6 +63,153 @@ SEEN_AT = {}   # token -> heure de sa dernière analyse
 RETRY = {}   # nombre de nouvelles tentatives par token
 CREATOR, CREATED, PRE = {}, Counter(), {}   # flux Pump.fun : créateur de chaque token, tokens par créateur, tokens à pré-filtrer
 FOUND, SEEN, WAIT, CAND = [], set(), {}, {}   # WAIT : token vu -> heure ; CAND : candidats à revérifier
+
+# ---- Telegram : variables à configurer dans Render ----
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_ADMIN_ID = str(os.environ.get("TELEGRAM_ADMIN_ID", "")).strip()
+SCANNER_PAUSED = threading.Event()
+TG_OFFSET = 0
+
+
+def telegram_request(method, data=None, timeout=10):
+    if not TELEGRAM_BOT_TOKEN:
+        return None
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+            data=data or {}, timeout=timeout
+        )
+        result = r.json()
+        if not result.get("ok"):
+            print("Telegram API error:", result)
+        return result
+    except Exception as e:
+        print("Telegram error:", e)
+        return None
+
+
+def telegram_send(message, chat_id=None):
+    target = chat_id if chat_id is not None else TELEGRAM_CHAT_ID
+    if not target or not TELEGRAM_BOT_TOKEN:
+        return False
+    result = telegram_request("sendMessage", {
+        "chat_id": target, "text": message, "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    })
+    return bool(result and result.get("ok"))
+
+
+def telegram_call(t):
+    symbol = html.escape(str(t.get("symbol") or "?"))
+    name = html.escape(str(t.get("name") or "Token"))
+    mint = html.escape(str(t.get("mint") or ""))
+    mc = float(t.get("mcap") or 0)
+    liq = float(t.get("liq") or 0)
+    score = t.get("score", "?")
+    axiom = t.get("axiom") or ("https://axiom.trade/t/" + str(t.get("mint") or ""))
+    # URL échappée pour éviter de casser le lien HTML.
+    axiom = html.escape(str(axiom), quote=True)
+    telegram_send(
+        "🚨 <b>NOUVEL APPEL TOKEN</b>\n\n"
+        f"🪙 <b>{symbol}</b> — {name}\n"
+        f"💰 Market cap : ${mc:,.0f}\n"
+        f"💧 Liquidité : ${liq:,.0f}\n"
+        f"📊 Score indicatif : {score}\n"
+        f"🔗 <a href=\"{axiom}\">Ouvrir le token</a>\n"
+        f"📋 Adresse : <code>{mint}</code>\n\n"
+        "⚠️ Signal automatique, pas une garantie de performance."
+    )
+
+
+def telegram_milestones(t):
+    base = float(t.get("mc_call") or 0)
+    current = float(t.get("mc_now") or 0)
+    if base <= 0 or current <= 0:
+        return
+    multiple = current / base
+    sent = t.setdefault("milestones_sent", [])
+    for level in (2, 3, 5, 10):
+        if multiple >= level and level not in sent:
+            symbol = html.escape(str(t.get("symbol") or "?"))
+            mint = html.escape(str(t.get("mint") or ""))
+            if telegram_send(
+                f"🎯 <b>{symbol} atteint x{level} !</b>\n"
+                f"Market cap : x{multiple:.2f}\n<code>{mint}</code>"
+            ):
+                sent.append(level)
+                save()
+
+
+def telegram_handle_update(update):
+    message = update.get("message") or update.get("edited_message") or {}
+    text = (message.get("text") or "").strip()
+    if not text.startswith("/"):
+        return
+    user_id = str((message.get("from") or {}).get("id", ""))
+    chat_id = message.get("chat", {}).get("id")
+    command = text.split()[0].split("@", 1)[0].lower()
+    if not TELEGRAM_ADMIN_ID or user_id != TELEGRAM_ADMIN_ID:
+        telegram_send("⛔ Commande réservée à l'administrateur.", chat_id)
+        return
+    if command == "/pause":
+        SCANNER_PAUSED.set()
+        reply = "⏸ Scanner mis en pause."
+    elif command == "/resume":
+        SCANNER_PAUSED.clear()
+        reply = "▶️ Scanner relancé."
+    elif command == "/stats":
+        reply = (
+            "📊 <b>STATISTIQUES</b>\n"
+            f"Tokens vus : {len(SEEN)}\nAppels : {len(FOUND)}\n"
+            f"En attente : {len(WAIT)}\nÀ revérifier : {len(CAND)}\n"
+            f"État : {'⏸ En pause' if SCANNER_PAUSED.is_set() else '▶️ Actif'}\n\n"
+            + "\n".join(f"• {html.escape(str(k))} : {v}" for k, v in STATS.most_common(12))
+        )
+    elif command == "/calls":
+        recent = FOUND[:10]
+        if not recent:
+            reply = "Aucun appel pour le moment."
+        else:
+            lines = ["📞 <b>DERNIERS APPELS</b>"]
+            for token in recent:
+                sym = html.escape(str(token.get("symbol") or "?"))
+                mint = html.escape(str(token.get("mint") or ""))
+                base = float(token.get("mc_call") or 0)
+                now = float(token.get("mc_now") or base)
+                mult = now / base if base else 0
+                lines.append(f"• <b>{sym}</b> — x{mult:.2f}\n<code>{mint}</code>")
+            reply = "\n\n".join(lines)
+    elif command == "/help":
+        reply = ("🤖 <b>COMMANDES ADMIN</b>\n/pause — mettre en pause\n"
+                 "/resume — relancer\n/stats — statistiques\n"
+                 "/calls — derniers appels\n/help — aide")
+    else:
+        return
+    telegram_send(reply, chat_id)
+
+
+def telegram_poll():
+    global TG_OFFSET
+    if not TELEGRAM_BOT_TOKEN:
+        print("Telegram désactivé : TELEGRAM_BOT_TOKEN absent")
+        return
+    telegram_request("deleteWebhook", {"drop_pending_updates": "false"})
+    while True:
+        try:
+            result = requests.get(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
+                params={"offset": TG_OFFSET, "timeout": 25}, timeout=30
+            ).json()
+            if result.get("ok"):
+                for update in result.get("result", []):
+                    TG_OFFSET = update["update_id"] + 1
+                    telegram_handle_update(update)
+            else:
+                time.sleep(3)
+        except Exception as e:
+            print("Telegram polling error:", e)
+            time.sleep(5)
 
 
 def no(reason):
@@ -423,6 +569,7 @@ def refresh():
                 tx = (p.get("txns") or {}).get("m5")
                 if tx is not None and (tx.get("buys") or 0) + (tx.get("sells") or 0) == 0:
                     t["alerts"].append("plus d'activité (token mort ?)")
+                telegram_milestones(t)
         time.sleep(1)
 
 
@@ -485,7 +632,7 @@ def min_liq_for(pre, mc):
 
 
 def can_call(t):
-    return t.get("lowcap") or ALLOW_RED or risk_level(t) != "red"
+    return risk_level(t) != "red"
 
 
 def ok_score(t):
@@ -499,7 +646,7 @@ def risk_level(t):
              (g("bundlers") or 0) > 15, g("uniq") is not None and g("uniq") < 50, (g("copies") or 0) >= 10,
              (g("creator_n") or 0) >= 3, (g("impact") or 0) > 5, (g("pc5") is not None and g("pc5") <= MAX_DROP_M5), (not g("pre")) and g("lp") is not None and g("lp") < 90,
              g("accel") is not None and g("accel") < 0.8, (g("net_max") or 0) >= 8])
-    crit = (g("pc5") is not None and g("pc5") <= MAX_DROP_M5) or (g("net_max") or 0) >= 15 or (g("dev") or 0) > 20 or (g("snipers") or 0) > 40 or (g("uniq") is not None and g("uniq") < 35)
+    crit = bool(g("alerts")) or (g("pc5") is not None and g("pc5") <= MAX_DROP_M5) or (g("net_max") or 0) >= 15 or (g("dev") or 0) > 20 or (g("snipers") or 0) > 40 or (g("uniq") is not None and g("uniq") < 35)
     return "red" if crit or n >= 3 else ("orange" if n else ("green" if g("score", 0) >= 75 else "blue"))
 
 
@@ -577,14 +724,16 @@ def step():
         # croissance exigée : 1 %/min (max 5 %) pour un token jeune ; pour un token de plus de 30 min, les holders ne doivent pas baisser
         need = 0 if t and (t.get("age") or 0) > 30 else min(MIN_GROWTH_PCT_MIN * mins, 5)
         grew = (not HOLDER_GROWTH) or h0 is None or h1 is None or h1 >= h0 * (1 + need / 100)
-        why = ("analyse indisponible" if not t else "score bas" if not ok_score(t)
-               else "rouge" if not can_call(t) else None if grew else "holders stagnent")
+        why = ("analyse indisponible" if not t
+               else "rouge" if not can_call(t)
+               else None if grew else "holders stagnent")
         if why is None:
             t.update(call=int(time.time()), mc_call=t["mcap"], h0=h0)
             FOUND.insert(0, t)
             del FOUND[200:]
             save()
             STATS["appelés"] += 1
+            telegram_call(t)
         else:
             STATS["revérif : " + why] += 1
             REJ.append(f"{(t or {}).get('symbol', '?')} : {why} (holders {h0}→{h1} en {mins:.0f} min)")
@@ -604,21 +753,20 @@ def step():
             del WAIT[m]
             SEEN.add(m)
             SEEN_AT[m] = time.time()
-            if t and "score" in t and ok_score(t):
-                if can_call(t):        # un 🔴 n'est appelé que s'il est low cap
+            if t and "score" in t:
+                if can_call(t):
                     if INSTANT_CALL:                 # appel direct, sans revérification
-                        t.update(call=int(time.time()), mc_call=t["mcap"], h0=t["holders"])
+                        t.update(call=int(time.time()), mc_call=t["mcap"], h0=t["holders"], mc_now=t["mcap"])
                         FOUND.insert(0, t)
                         del FOUND[200:]
                         save()
                         STATS["appelés"] += 1
+                        telegram_call(t)
                     else:
                         CAND[m] = {"t": time.time(), "h0": t["holders"]}
                         STATS["1er passage OK"] += 1
                 else:
                     STATS["rouge (non appelé)"] += 1
-            elif t and "score" in t:
-                STATS["score bas"] += 1
     track()
     if time.time() - LAST["ref"] >= REFRESH_SEC:
         LAST["ref"] = time.time()
@@ -633,7 +781,8 @@ def backlog():
 def scanner():
     load()
     while True:
-        step()
+        if not SCANNER_PAUSED.is_set():
+            step()
         time.sleep(2)
 
 
@@ -777,6 +926,8 @@ def home():
 
 if __name__ == "__main__":
     threading.Thread(target=scanner, daemon=True).start()
+    threading.Thread(target=telegram_poll, daemon=True).start()
     if not TRENDING_ONLY:
         threading.Thread(target=pump_feed, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+
