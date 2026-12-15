@@ -1,4 +1,6 @@
 import os, json, time, threading, requests, html
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, jsonify
@@ -70,6 +72,8 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_ADMIN_ID = str(os.environ.get("TELEGRAM_ADMIN_ID", "")).strip()
 SCANNER_PAUSED = threading.Event()
 TG_OFFSET = 0
+LAST_DAILY_REPORT = ""
+PARIS_TZ = ZoneInfo("Europe/Paris")
 
 
 def telegram_request(method, data=None, timeout=10):
@@ -141,6 +145,38 @@ def telegram_milestones(t):
                 save()
 
 
+def daily_report_text(day=None):
+    """Bilan des tokens appelés ce jour-là, selon l'heure de Paris."""
+    day = day or datetime.now(PARIS_TZ).date()
+    daily = []
+    for token in FOUND:
+        called_at = token.get("call")
+        if not called_at:
+            continue
+        try:
+            if datetime.fromtimestamp(float(called_at), PARIS_TZ).date() == day:
+                daily.append(token)
+        except (TypeError, ValueError, OSError):
+            continue
+
+    multiples = []
+    for token in daily:
+        base = float(token.get("mc_call") or 0)
+        peak = float(token.get("mc_max") or token.get("mc_now") or base)
+        multiples.append(peak / base if base > 0 else 0)
+
+    counts = {level: sum(m >= level for m in multiples) for level in (2, 3, 5, 10)}
+    return (
+        f"📊 <b>TOKEN SCANNER — BILAN DU {day.strftime('%d/%m/%Y')}</b>\\n\\n"
+        f"📞 Tokens appelés : <b>{len(daily)}</b>\\n"
+        f"🟢 X2 et + : <b>{counts[2]}</b>\\n"
+        f"🚀 X3 et + : <b>{counts[3]}</b>\\n"
+        f"🔥 X5 et + : <b>{counts[5]}</b>\\n"
+        f"💎 X10 et + : <b>{counts[10]}</b>\\n\\n"
+        "Calcul basé sur le meilleur market cap observé depuis l'appel."
+    )
+
+
 def telegram_handle_update(update):
     message = update.get("message") or update.get("edited_message") or {}
     text = (message.get("text") or "").strip()
@@ -166,6 +202,8 @@ def telegram_handle_update(update):
             f"État : {'⏸ En pause' if SCANNER_PAUSED.is_set() else '▶️ Actif'}\n\n"
             + "\n".join(f"• {html.escape(str(k))} : {v}" for k, v in STATS.most_common(12))
         )
+    elif command == "/bilan":
+        reply = daily_report_text()
     elif command == "/calls":
         recent = FOUND[:10]
         if not recent:
@@ -487,7 +525,8 @@ def analyse(mint):
 def save():
     try:
         with open(DATA_FILE, "w") as f:
-            json.dump({"found": FOUND, "seen": list(SEEN)[-5000:]}, f)
+            json.dump({"found": FOUND, "seen": list(SEEN)[-5000:],
+                       "last_daily_report": LAST_DAILY_REPORT}, f)
     except Exception as e:
         print("save error:", e)
 
@@ -498,6 +537,7 @@ def load():
             d = json.load(f)
         FOUND.extend(d.get("found", []))
         SEEN.update(d.get("seen", []))
+        globals()["LAST_DAILY_REPORT"] = d.get("last_daily_report", "")
     except Exception:
         pass
 
@@ -778,6 +818,22 @@ def backlog():
     return any(now >= at for at in WAIT.values()) or any(now - c["t"] >= RECHECK_MIN * 60 for c in CAND.values())
 
 
+def daily_report_loop():
+    """Publie automatiquement le bilan une fois par jour à 23 h, heure de Paris."""
+    global LAST_DAILY_REPORT
+    while True:
+        now = datetime.now(PARIS_TZ)
+        if now.hour == 23 and now.minute == 0:
+            today = now.date().isoformat()
+            if LAST_DAILY_REPORT != today:
+                if telegram_send(daily_report_text(now.date())):
+                    LAST_DAILY_REPORT = today
+                    save()
+            time.sleep(60)
+        else:
+            time.sleep(15)
+
+
 def scanner():
     load()
     while True:
@@ -927,6 +983,7 @@ def home():
 if __name__ == "__main__":
     threading.Thread(target=scanner, daemon=True).start()
     threading.Thread(target=telegram_poll, daemon=True).start()
+    threading.Thread(target=daily_report_loop, daemon=True).start()
     if not TRENDING_ONLY:
         threading.Thread(target=pump_feed, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
