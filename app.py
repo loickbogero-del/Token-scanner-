@@ -167,12 +167,12 @@ def daily_report_text(day=None):
 
     counts = {level: sum(m >= level for m in multiples) for level in (2, 3, 5, 10)}
     return (
-        f"📊 <b>TOKEN SCANNER — BILAN DU {day.strftime('%d/%m/%Y')}</b>\\n\\n"
-        f"📞 Tokens appelés : <b>{len(daily)}</b>\\n"
-        f"🟢 X2 et + : <b>{counts[2]}</b>\\n"
-        f"🚀 X3 et + : <b>{counts[3]}</b>\\n"
-        f"🔥 X5 et + : <b>{counts[5]}</b>\\n"
-        f"💎 X10 et + : <b>{counts[10]}</b>\\n\\n"
+        f"📊 <b>TOKEN SCANNER — BILAN DU {day.strftime('%d/%m/%Y')}</b>\n\n"
+        f"📞 Tokens appelés : <b>{len(daily)}</b>\n"
+        f"🟢 X2 et + : <b>{counts[2]}</b>\n"
+        f"🚀 X3 et + : <b>{counts[3]}</b>\n"
+        f"🔥 X5 et + : <b>{counts[5]}</b>\n"
+        f"💎 X10 et + : <b>{counts[10]}</b>\n\n"
         "Calcul basé sur le meilleur market cap observé depuis l'appel."
     )
 
@@ -221,7 +221,7 @@ def telegram_handle_update(update):
     elif command == "/help":
         reply = ("🤖 <b>COMMANDES ADMIN</b>\n/pause — mettre en pause\n"
                  "/resume — relancer\n/stats — statistiques\n"
-                 "/calls — derniers appels\n/help — aide")
+                 "/calls — derniers appels\n/bilan — bilan du jour\n/help — aide")
     else:
         return
     telegram_send(reply, chat_id)
@@ -987,4 +987,6 @@ if __name__ == "__main__":
     if not TRENDING_ONLY:
         threading.Thread(target=pump_feed, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+
+
 
